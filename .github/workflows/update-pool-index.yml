@@ -1,0 +1,90 @@
+name: Update Pool Index
+
+on:
+  schedule:
+    # Run every 6 hours to keep pool data fresh
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    # Allow manual trigger
+    inputs:
+      max_pools:
+        description: 'Maximum pools to index'
+        required: false
+        default: '5000'
+
+jobs:
+  update-pool-index:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build pool index
+        env:
+          ARBITRUM_RPC_URL: ${{ secrets.ARBITRUM_RPC_URL }}
+        run: |
+          echo "Starting pool index build at $(date)"
+          npx ts-node scripts/build-pool-index.ts \
+            --max-pools ${{ github.event.inputs.max_pools || '5000' }} \
+            --output data/arbitrum-pool-index.json \
+            --verbose
+          echo "Pool index build completed at $(date)"
+
+      - name: Check for changes
+        id: check_changes
+        run: |
+          if git diff --quiet data/arbitrum-pool-index.json; then
+            echo "changed=false" >> $GITHUB_OUTPUT
+            echo "No changes to pool index"
+          else
+            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "Pool index has changes"
+            # Show summary of changes
+            echo "=== Pool Index Stats ==="
+            head -20 data/arbitrum-pool-index.json | grep -E '"(generatedAt|totalPools|totalTokens)"' || true
+          fi
+
+      - name: Commit and push changes
+        if: steps.check_changes.outputs.changed == 'true'
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+
+          # Get stats from the index
+          POOLS=$(grep -o '"totalPools":[0-9]*' data/arbitrum-pool-index.json | grep -o '[0-9]*' || echo "unknown")
+          TOKENS=$(grep -o '"totalTokens":[0-9]*' data/arbitrum-pool-index.json | grep -o '[0-9]*' || echo "unknown")
+
+          git add data/arbitrum-pool-index.json
+          git commit -m "chore: Update pool index - ${POOLS} pools, ${TOKENS} tokens
+
+Automated pool index refresh
+Generated at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          git push origin ${{ github.ref_name }}
+
+      - name: Summary
+        run: |
+          echo "## Pool Index Update Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          if [ "${{ steps.check_changes.outputs.changed }}" == "true" ]; then
+            echo "✅ Pool index updated and committed" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "ℹ️ No changes to pool index" >> $GITHUB_STEP_SUMMARY
+          fi
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Index Stats" >> $GITHUB_STEP_SUMMARY
+          echo '```json' >> $GITHUB_STEP_SUMMARY
+          head -25 data/arbitrum-pool-index.json >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY

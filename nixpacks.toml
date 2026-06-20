@@ -1,0 +1,13 @@
+[phases.install]
+cmds = [
+  "cp package.cow.json package.json",
+  "rm -f package-lock.json",
+  "npm install",
+  "npm install typescript ts-node --save-dev"
+]
+
+[phases.build]
+cmds = ["npx tsc -p tsconfig.cow.json"]
+
+[start]
+cmd = "NODE_ENV=production node build/cow/index.js"

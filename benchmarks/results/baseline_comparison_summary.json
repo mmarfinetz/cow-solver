@@ -1,0 +1,27 @@
+{
+  "oldBaseline": {
+    "avgPathsUsed": 0,
+    "avgNetProfit": {
+      "type": "BigNumber",
+      "hex": "-0x0cca2e51310000"
+    },
+    "avgTimeMs": 0.8833333333333333,
+    "pathSource": "External (pre-supplied)"
+  },
+  "newBaseline": {
+    "avgPathsFound": 0,
+    "avgPathsUsed": 0,
+    "avgNetProfit": {
+      "type": "BigNumber",
+      "hex": "-0x0cca2e51310000"
+    },
+    "avgTimeMs": 0.35,
+    "pathSource": "Self-contained (integrated)"
+  },
+  "improvement": {
+    "profitIncrease": 0,
+    "profitDecrease": 0,
+    "profitSame": 60,
+    "avgPercentImprovement": 0
+  }
+}

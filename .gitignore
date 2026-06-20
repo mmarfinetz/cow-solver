@@ -1,0 +1,102 @@
+# Dependencies
+node_modules/*
+!node_modules/.gitkeep
+npm-debug.log
+yarn-debug.log
+yarn-error.log
+
+# Frontend (entire directory)
+frontend/
+node_modules/.cache/babel-loader
+
+# Environment variables
+.env
+.env.*
+.env.local
+!.env.example
+.envrc
+*.pem
+*.key
+
+# Python virtual environment
+venv/
+__pycache__/
+*.pyc
+
+# Build output
+dist/*
+!dist/.gitkeep
+build/*
+!build/.gitkeep
+*.tsbuildinfo
+
+# Build artifacts (executable binaries)
+arbitrage-bot
+*.exe
+*.bin
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+.AppleDouble
+.LSOverride
+
+# Hardhat files
+cache/*
+!cache/.gitkeep
+artifacts/*
+!artifacts/.gitkeep
+typechain-types/*
+!typechain-types/.gitkeep
+
+# Coverage
+coverage/
+coverage.json
+.nyc_output/
+
+# Logs
+logs/
+*.log
+
+# Archives and generated release bundles
+*.tar.gz
+*.tgz
+*.zip
+arxiv_submission/
+Alpha-Router/
+
+# Generated analysis files
+repomix-output.txt
+*.analysis
+benchmarks/results/results.json
+
+# Temporary test files
+test-output/
+*.test.tmp
+*.tmp
+*.bak
+*.backup
+
+# TypeScript output for script-local helper modules
+scripts/fork/*.js
+scripts/fork/*.js.map
+
+# Local development
+.local/
+.cursor/
+.cursorignore
+.cursorrules
+.claude/
+AGENTS.md
+CLAUDE.md
+**/CLAUDE.md
+
+# Claude AI directories
+.claude/agents/

@@ -1,0 +1,752 @@
+[
+  {
+    "instance": "ex-homo-med-med-glow.json",
+    "seed": 0,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 33,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 2,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-homo-med-med-glow.json",
+    "seed": 1,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-homo-med-med-glow.json",
+    "seed": 2,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-homo-med-med-glow.json",
+    "seed": 3,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-homo-med-med-glow.json",
+    "seed": 4,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-homo-med-med-glow.json",
+    "seed": 5,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-homo-med-med-glow.json",
+    "seed": 6,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-homo-med-med-glow.json",
+    "seed": 7,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-homo-med-med-glow.json",
+    "seed": 8,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-homo-med-med-glow.json",
+    "seed": 9,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-lg-high-ghigh.json",
+    "seed": 0,
+    "gasRegime": "high",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-lg-high-ghigh.json",
+    "seed": 1,
+    "gasRegime": "high",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-lg-high-ghigh.json",
+    "seed": 2,
+    "gasRegime": "high",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-lg-high-ghigh.json",
+    "seed": 3,
+    "gasRegime": "high",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-lg-high-ghigh.json",
+    "seed": 4,
+    "gasRegime": "high",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-lg-high-ghigh.json",
+    "seed": 5,
+    "gasRegime": "high",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-lg-high-ghigh.json",
+    "seed": 6,
+    "gasRegime": "high",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-lg-high-ghigh.json",
+    "seed": 7,
+    "gasRegime": "high",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-lg-high-ghigh.json",
+    "seed": 8,
+    "gasRegime": "high",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-lg-high-ghigh.json",
+    "seed": 9,
+    "gasRegime": "high",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-6400000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-sm-low-glow.json",
+    "seed": 0,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-sm-low-glow.json",
+    "seed": 1,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-sm-low-glow.json",
+    "seed": 2,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-sm-low-glow.json",
+    "seed": 3,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-sm-low-glow.json",
+    "seed": 4,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-sm-low-glow.json",
+    "seed": 5,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-sm-low-glow.json",
+    "seed": 6,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-sm-low-glow.json",
+    "seed": 7,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-sm-low-glow.json",
+    "seed": 8,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  },
+  {
+    "instance": "ex-mixed-sm-low-glow.json",
+    "seed": 9,
+    "gasRegime": "low",
+    "oldBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 1,
+      "swaps": 0
+    },
+    "newBaseline": {
+      "pathsFound": 0,
+      "pathsUsed": 0,
+      "grossProfit": "0",
+      "netProfit": "-800000000000000",
+      "timeMs": 0,
+      "swaps": 0
+    },
+    "improvement": {
+      "profitDiff": "0",
+      "profitPercent": 0
+    }
+  }
+]

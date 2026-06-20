@@ -1,0 +1,13 @@
+{
+  "mode": "quick",
+  "blocksProcessed": 1,
+  "totalPools": 40,
+  "totalInstances": 3,
+  "totalRuns": 12,
+  "profitableRuns": 0,
+  "avgProfitEth": 0,
+  "avgProfitUsd": 0,
+  "avgExecutionTimeMs": 0,
+  "successRate": 0,
+  "totalTimeMs": 20172
+}

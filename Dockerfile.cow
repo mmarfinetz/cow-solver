@@ -1,0 +1,68 @@
+# Build stage
+FROM node:18-alpine AS builder
+
+WORKDIR /app
+
+# Copy only what's needed for build
+COPY package.cow.json package.json
+COPY tsconfig.cow.json tsconfig.json
+
+# Install all dependencies (including devDependencies for build)
+RUN npm install
+
+# Copy source files
+COPY src src
+
+# Copy data files for build inclusion
+COPY data data
+
+# Build TypeScript
+RUN npx tsc -p tsconfig.json
+
+# Copy data to build output (for runtime access)
+RUN cp -r data build/
+
+# Verify pool index exists during build
+RUN echo "=== BUILD VERIFICATION ===" && \
+    ls -la /app/data/ && \
+    ls -la /app/build/data/ && \
+    echo "Pool index size:" && \
+    wc -c /app/build/data/arbitrum-pool-index.json
+
+# Production stage
+FROM node:18-alpine
+
+WORKDIR /app
+
+# Copy package.json and install only production deps
+COPY package.cow.json package.json
+RUN npm install --only=production && npm cache clean --force
+
+# Copy built files from builder
+COPY --from=builder /app/build ./build
+
+# Explicitly copy data directory (belt and suspenders)
+COPY --from=builder /app/build/data ./build/data
+
+# Verify the pool index exists at runtime location
+RUN echo "=== FINAL BUILD CHECK ===" && \
+    ls -la /app/build/data/ && \
+    test -f /app/build/data/arbitrum-pool-index.json && \
+    echo "Pool index verified: $(wc -c < /app/build/data/arbitrum-pool-index.json) bytes"
+
+# Non-root user for security
+RUN addgroup -g 1001 -S nodejs && adduser -S nodejs -u 1001
+USER nodejs
+
+EXPOSE 8000
+
+ENV NODE_ENV=production
+# REDUCED: Use 2GB heap to prevent OOM - Railway provides 8GB but we need headroom
+# This matches actual usage patterns and prevents memory bloat
+ENV NODE_OPTIONS="--max-old-space-size=2048 --expose-gc"
+
+# Start the solver - verify data exists first
+CMD echo "=== RUNTIME VERIFICATION ===" && \
+    ls -la /app/build/data/ 2>&1 || echo "NO DATA DIR" && \
+    ls -la /app/build/ 2>&1 | head -10 && \
+    node build/cow/index.js

@@ -1,0 +1,28 @@
+{
+  "totalInstances": 6,
+  "totalTests": 30,
+  "oldBaseline": {
+    "avgPathsFound": 0,
+    "avgPathsUsed": 0,
+    "avgNetProfit": {
+      "type": "BigNumber",
+      "hex": "-0x097951b766aaaa"
+    },
+    "avgTimeMs": 1.5666666666666667
+  },
+  "newBaseline": {
+    "avgPathsFound": 0,
+    "avgPathsUsed": 0,
+    "avgNetProfit": {
+      "type": "BigNumber",
+      "hex": "-0x097951b766aaaa"
+    },
+    "avgTimeMs": 0.4666666666666667
+  },
+  "improvement": {
+    "betterCount": 0,
+    "worseCount": 0,
+    "sameCount": 30,
+    "avgPercentImprovement": 0
+  }
+}

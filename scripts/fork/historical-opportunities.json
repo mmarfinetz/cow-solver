@@ -1,0 +1,82 @@
+[
+  {
+    "block": 19100000,
+    "date": "2024-01-15",
+    "opportunity": "WETH/USDC cross-DEX spread",
+    "estimated_profit_eth": "0.15",
+    "description": "Uniswap V2 vs V3 price gap during volatility",
+    "gas_price_gwei": 35
+  },
+  {
+    "block": 19200000,
+    "date": "2024-01-28",
+    "opportunity": "DAI/USDC triangular via Curve",
+    "estimated_profit_eth": "0.08",
+    "description": "Curve 3pool vs Uniswap V2 arbitrage",
+    "gas_price_gwei": 25
+  },
+  {
+    "block": 19300000,
+    "date": "2024-02-10",
+    "opportunity": "WETH-USDC-DAI triangle",
+    "estimated_profit_eth": "0.12",
+    "description": "Multi-hop across Uniswap V3 + Sushiswap",
+    "gas_price_gwei": 42
+  },
+  {
+    "block": 19400000,
+    "date": "2024-02-23",
+    "opportunity": "Stablecoin spread",
+    "estimated_profit_eth": "0.05",
+    "description": "USDC/DAI depeg arbitrage via Curve + Uniswap",
+    "gas_price_gwei": 18
+  },
+  {
+    "block": 19500000,
+    "date": "2024-03-07",
+    "opportunity": "WETH multi-DEX",
+    "estimated_profit_eth": "0.22",
+    "description": "4-hop route across V2/V3/Balancer",
+    "gas_price_gwei": 55
+  },
+  {
+    "block": 19600000,
+    "date": "2024-03-20",
+    "opportunity": "USDT/USDC/DAI stable",
+    "estimated_profit_eth": "0.04",
+    "description": "Curve tripool imbalance",
+    "gas_price_gwei": 28
+  },
+  {
+    "block": 19700000,
+    "date": "2024-04-02",
+    "opportunity": "WETH-WBTC cross",
+    "estimated_profit_eth": "0.18",
+    "description": "Balancer vs Uniswap V3 spread",
+    "gas_price_gwei": 38
+  },
+  {
+    "block": 19800000,
+    "date": "2024-04-15",
+    "opportunity": "Multi-stablecoin",
+    "estimated_profit_eth": "0.07",
+    "description": "USDC-DAI-USDT-USDC cycle",
+    "gas_price_gwei": 31
+  },
+  {
+    "block": 19900000,
+    "date": "2024-04-28",
+    "opportunity": "WETH fragmented",
+    "estimated_profit_eth": "0.25",
+    "description": "5+ DEX route during high volatility",
+    "gas_price_gwei": 65
+  },
+  {
+    "block": 20000000,
+    "date": "2024-05-11",
+    "opportunity": "Low gas arbitrage",
+    "estimated_profit_eth": "0.09",
+    "description": "Simple 2-hop during low gas period",
+    "gas_price_gwei": 12
+  }
+]

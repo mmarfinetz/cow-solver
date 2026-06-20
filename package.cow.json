@@ -1,0 +1,42 @@
+{
+  "name": "cow-solver",
+  "version": "1.0.0",
+  "description": "CoW Protocol Solver",
+  "type": "commonjs",
+  "main": "build/cow/index.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.cow.json",
+    "start": "NODE_ENV=production node build/cow/index.js",
+    "dev": "ts-node src/cow/index.ts"
+  },
+  "dependencies": {
+    "@ethersproject/providers": "5.7.2",
+    "@ethersproject/wallet": "5.7.0",
+    "@flashbots/ethers-provider-bundle": "0.6.2",
+    "@types/express": "^5.0.3",
+    "@types/node-fetch": "^2.6.12",
+    "axios": "^1.7.9",
+    "colors": "^1.4.0",
+    "dotenv": "^16.4.1",
+    "ethers": "5.7.2",
+    "express": "^5.1.0",
+    "express-rate-limit": "^8.1.0",
+    "lodash": "^4.17.21",
+    "node-fetch": "^2.7.0",
+    "p-limit": "^5.0.0",
+    "socket.io": "^4.8.1",
+    "winston": "^3.11.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/lodash": "^4.14.202",
+    "@types/node": ">=16.0.0",
+    "@types/ws": "^8.5.13",
+    "@types/p-limit": "^2.1.0",
+    "ts-node": "^10.9.2",
+    "typescript": ">=4.5.0"
+  }
+}
