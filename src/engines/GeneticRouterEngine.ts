@@ -40,12 +40,17 @@ export interface GARouterConfig {
     profileEnabled?: boolean; // Optional profiling of runtime breakdown
     // When true, log all candidate fitness vectors across generations
     logCandidates?: boolean;
+    // Executes a whole plan on one state. Required when distinct paths reuse a pool.
+    evaluateJointPlan?: (chromosome: Chromosome, tradeVolume: BigNumber, targetToken?: string) => Promise<{
+        surplus: BigNumber; gas: BigNumber; slippage?: BigNumber; risk?: number;
+    }>;
+    seedPlans?: Array<{ paths: RouteHop[][]; splitRatios: number[] }>;
 }
 
 /**
  * Hop in a trading route
  */
-interface RouteHop {
+export interface RouteHop {
     fromToken: string;
     toToken: string;
     market: MarketType;
@@ -267,6 +272,13 @@ export class GeneticRouterEngine {
         startToken: string
     ): Promise<void> {
         this.population = [];
+        for (const seed of this.config.seedPlans ?? []) {
+            if (this.population.length >= this.config.populationSize) break;
+            if (this.checkFeasibility(seed.paths)) this.population.push({
+                id: this.generateChromosomeId(), paths: seed.paths.map(p => [...p]),
+                splitRatios: [...seed.splitRatios], fitness: this.createEmptyFitness(), feasible: true
+            });
+        }
 
         // Skip arbitrage cycle detection when routing user orders (targetToken is set)
         // DualDecompositionOptimizer runs Bellman-Ford to find MEV cycles, which is
@@ -278,6 +290,7 @@ export class GeneticRouterEngine {
                 const topPaths = dualResult.optimalPaths.slice(0, Math.floor(this.config.populationSize * 0.6));
 
                 for (const path of topPaths) {
+                    if (this.population.length >= this.config.populationSize) break;
                     const chromosome = this.pathToChromosome(path, [1.0]); // Single path, 100%
                     if (chromosome) {
                         this.population.push(chromosome);
@@ -412,7 +425,7 @@ export class GeneticRouterEngine {
      * Generate random chromosome
      */
     private generateRandomChromosome(startToken: string): Chromosome | null {
-        const numPaths = 1 + Math.floor(Math.random() * (this.config.maxSplitPaths - 1));
+        const numPaths = 1 + Math.floor(Math.random() * Math.max(1, this.config.maxSplitPaths));
         const paths: RouteHop[][] = [];
         const splitRatios: number[] = [];
 
@@ -727,7 +740,8 @@ export class GeneticRouterEngine {
         tradeVolume: BigNumber,
         targetToken?: string
     ): Promise<void> {
-        if (!this.quoteService) {
+        for (const chromosome of chromosomes) this.preparePlan(chromosome);
+        if (!this.quoteService || this.config.evaluateJointPlan) {
             // Fallback to sequential evaluation
             for (const chromosome of chromosomes) {
                 chromosome.fitness = await this.evaluateFitness(chromosome, tradeVolume, targetToken);
@@ -767,7 +781,7 @@ export class GeneticRouterEngine {
                     continue;
                 }
 
-                const allocatedVolume = safeAllocationMultiply(tradeVolume, ratio);
+                const allocatedVolume = this.allocatedAmounts(chromosome, tradeVolume)[pathIdx];
                 pathStates.push({
                     chromosome,
                     pathIndex: pathIdx,
@@ -917,6 +931,7 @@ export class GeneticRouterEngine {
     ): Promise<FitnessVector> {
         this.evaluationCount++;
         const t0 = this.profile.enabled ? Date.now() : 0;
+        this.preparePlan(chromosome);
 
         if (!chromosome.feasible) {
             const res = this.createInfeasibleFitness();
@@ -925,6 +940,23 @@ export class GeneticRouterEngine {
                 this.profile.counts.fitnessEvals += 1;
             }
             return res;
+        }
+
+        if (this.config.evaluateJointPlan) {
+            try {
+                const result = await this.config.evaluateJointPlan(chromosome, tradeVolume, targetToken);
+                if (result.gas.lt(0)) throw new Error('Negative joint gas estimate');
+                const slippage = result.slippage ?? BigNumber.from(0);
+                const risk = result.risk ?? 0;
+                return { ...result, slippage, risk, dominates: other =>
+                    result.surplus.gte(other.surplus) && result.gas.lte(other.gas) &&
+                    slippage.lte(other.slippage) && risk <= other.risk &&
+                    (result.surplus.gt(other.surplus) || result.gas.lt(other.gas) || slippage.lt(other.slippage) || risk < other.risk)
+                };
+            } catch {
+                chromosome.feasible = false;
+                return this.createInfeasibleFitness();
+            }
         }
 
         let totalSurplus = BigNumber.from(0);
@@ -947,7 +979,7 @@ export class GeneticRouterEngine {
                 return res;
             }
 
-            const allocatedVolume = safeAllocationMultiply(tradeVolume, ratio);
+            const allocatedVolume = this.allocatedAmounts(chromosome, tradeVolume)[pathIdx];
 
             let currentAmount = allocatedVolume;
             let pathGas = BigNumber.from(0);
@@ -1215,7 +1247,8 @@ export class GeneticRouterEngine {
         const mutated: Chromosome = {
             ...chromosome,
             id: this.generateChromosomeId(),
-            paths: chromosome.paths.map(p => [...p])
+            paths: chromosome.paths.map(p => [...p]),
+            splitRatios: [...chromosome.splitRatios]
         };
 
         const mutationType = Math.random();
@@ -1464,7 +1497,9 @@ export class GeneticRouterEngine {
             }
         }
 
-        // Track best individual
+        // A deadline may expire before evolution. Select the best evaluated feasible seed.
+        this.population.sort((a, b) => this.comparePlans(a, b));
+        this.updateParetoFront();
         let bestEver: Chromosome = this.population[0];
 
         // Dynamic MIN_GENERATIONS based on remaining time budget
@@ -1485,30 +1520,22 @@ export class GeneticRouterEngine {
             };
         }
 
-        // Scale MIN_GENERATIONS based on remaining time (1-3 generations)
-        const MIN_GENERATIONS = remainingBudget > 400 ? 3 : (remainingBudget > 200 ? 2 : 1);
-
         // Main evolution loop (anytime)
-        // Run at least MIN_GENERATIONS, then respect time budget
         while (
-            this.generation < MIN_GENERATIONS ||
-            (this.generation < this.config.maxGenerations &&
-             (Date.now() - evolutionStartTime) < this.config.timeBudgetMs)
+            this.generation < this.config.maxGenerations &&
+            (Date.now() - evolutionStartTime) < this.config.timeBudgetMs
         ) {
             const nextGeneration: Chromosome[] = [];
 
             // Elitism: keep top performers
             const sortStart = this.profile.enabled ? Date.now() : 0;
-            const sorted = [...this.population].sort((a, b) => {
-                const diff = b.fitness.surplus.sub(a.fitness.surplus);
-                return diff.isZero() ? 0 : (diff.isNegative() ? -1 : 1);
-            });
+            const sorted = [...this.population].sort((a, b) => this.comparePlans(a, b));
             if (this.profile.enabled) {
                 this.profile.timers.sortingMs += (Date.now() - sortStart);
                 this.profile.counts.sorts += 1;
             }
             
-            for (let i = 0; i < this.config.eliteCount; i++) {
+            for (let i = 0; i < Math.min(this.config.eliteCount, sorted.length); i++) {
                 nextGeneration.push(sorted[i]);
             }
 
@@ -1565,8 +1592,8 @@ export class GeneticRouterEngine {
             }
 
             // Update best
-            const generationBest = sorted[0];
-            if (generationBest.fitness.surplus.gt(bestEver.fitness.surplus)) {
+            const generationBest = [...this.population].sort((a, b) => this.comparePlans(a, b))[0];
+            if (this.comparePlans(generationBest, bestEver) < 0) {
                 bestEver = generationBest;
             }
 
@@ -1593,7 +1620,7 @@ export class GeneticRouterEngine {
         this.currentTargetToken = undefined;
 
         const evolutionTime = Date.now() - evolutionStartTime;
-        const totalTime = setupTime + evolutionTime;
+        const totalTime = evolutionTime;
 
         logDebug("GA optimization completed", {
             gens: this.generation,
@@ -1738,6 +1765,56 @@ export class GeneticRouterEngine {
     /**
      * Helper methods
      */
+    private comparePlans(a: Chromosome, b: Chromosome): number {
+        if (a.feasible !== b.feasible) return a.feasible ? -1 : 1;
+        if (!a.fitness.surplus.eq(b.fitness.surplus)) return a.fitness.surplus.gt(b.fitness.surplus) ? -1 : 1;
+        return a.fitness.gas.eq(b.fitness.gas) ? 0 : a.fitness.gas.lt(b.fitness.gas) ? -1 : 1;
+    }
+
+    private preparePlan(chromosome: Chromosome): void {
+        if (!chromosome.feasible) return;
+        const ratios = chromosome.splitRatios;
+        if (!chromosome.paths.length || chromosome.paths.length !== ratios.length ||
+            ratios.some(r => !Number.isFinite(r) || r <= 0 || r > 1) ||
+            Math.abs(ratios.reduce((a, b) => a + b, 0) - 1) > 1e-6) {
+            chromosome.feasible = false;
+            return;
+        }
+        const merged = new Map<string, { path: RouteHop[]; ratio: number }>();
+        chromosome.paths.forEach((path, i) => {
+            const key = path.map(h => [h.protocol, h.poolId.toLowerCase(), h.fromToken.toLowerCase(), h.toToken.toLowerCase(), h.feeTier ?? 0].join(':')).join('/');
+            const previous = merged.get(key);
+            if (previous) previous.ratio += ratios[i];
+            else merged.set(key, { path, ratio: ratios[i] });
+        });
+        const entries = [...merged.values()];
+        const weights = entries.map(e => Math.floor(e.ratio * 10000 + 1e-8));
+        weights[weights.length - 1] += 10000 - weights.reduce((a, b) => a + b, 0);
+        if (weights.some(w => w <= 0)) { chromosome.feasible = false; return; }
+        chromosome.paths = entries.map(e => [...e.path]);
+        chromosome.splitRatios = weights.map(w => w / 10000);
+        const touched = new Set<string>();
+        for (const path of chromosome.paths) for (const hop of path) {
+            const key = `${hop.protocol}:${hop.poolId.toLowerCase()}`;
+            if (touched.has(key) && !this.config.evaluateJointPlan) {
+                // Independent spot quotes cannot price state changes across shared pools.
+                chromosome.feasible = false;
+                return;
+            }
+            touched.add(key);
+        }
+    }
+
+    private allocatedAmounts(chromosome: Chromosome, volume: BigNumber): BigNumber[] {
+        let allocated = BigNumber.from(0);
+        return chromosome.splitRatios.map((ratio, i) => {
+            const amount = i + 1 === chromosome.splitRatios.length ? volume.sub(allocated) :
+                volume.mul(Math.round(ratio * 10000)).div(10000);
+            allocated = allocated.add(amount);
+            return amount;
+        });
+    }
+
     private generateChromosomeId(): string {
         return `chr_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
     }
