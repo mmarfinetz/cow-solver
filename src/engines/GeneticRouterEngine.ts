@@ -820,8 +820,8 @@ export class GeneticRouterEngine {
                     request: {
                         poolAddress: hop.poolId || '',
                         poolType: isV3 ? 'v3' : 'v2',
-                        tokenIn: hop.fromToken,
-                        tokenOut: hop.toToken,
+                        tokenIn: this.canonicalToken(hop.market, hop.fromToken),
+                        tokenOut: this.canonicalToken(hop.market, hop.toToken),
                         amountIn: state.currentAmount,
                         fee: hop.feeTier,
                         isSynthetic: hop.isSynthetic
@@ -888,6 +888,10 @@ export class GeneticRouterEngine {
         // Set final fitness
         for (const [chromosome, fitness] of chromosomeFitness.entries()) {
             if (fitness.anyFailed) {
+                // Quotes failed: the route is not actually usable. Keep the
+                // feasible flag consistent with reality so the consumer does not
+                // treat a zero-output chromosome as a solution.
+                chromosome.feasible = false;
                 chromosome.fitness = this.createInfeasibleFitness();
                 continue;
             }
@@ -919,6 +923,19 @@ export class GeneticRouterEngine {
         }
 
         logDebug(`⚡ Parallel evaluation: ${chromosomes.length} chromosomes, ${maxHops} hop levels`);
+    }
+
+    /**
+     * Resolve a token address to the exact casing the market expects.
+     * The token graph and hops are lowercased (see buildTokenGraph), but market
+     * quote functions match their `tokens` array case-sensitively (checksummed).
+     * Passing the lowercase form makes getTokensOut return 0, which made every
+     * chromosome evaluate as infeasible. Resolve back to the market's own casing.
+     */
+    private canonicalToken(market: any, token: string): string {
+        const lc = token.toLowerCase();
+        const match = market?.tokens?.find((t: string) => t.toLowerCase() === lc);
+        return match ?? token;
     }
 
     /**
@@ -988,14 +1005,15 @@ export class GeneticRouterEngine {
             // Simulate trades along path
             for (const hop of path) {
                 try {
-                    // Calculate output
+                    // Calculate output (resolve tokens to the market's casing)
                     const outputAmount = await hop.market.getTokensOut(
-                        hop.fromToken,
-                        hop.toToken,
+                        this.canonicalToken(hop.market, hop.fromToken),
+                        this.canonicalToken(hop.market, hop.toToken),
                         currentAmount
                     );
 
                     if (outputAmount.isZero()) {
+                        chromosome.feasible = false;
                         const res = this.createInfeasibleFitness();
                         if (this.profile.enabled) {
                             this.profile.timers.fitnessEvalMs += (Date.now() - t0);
@@ -1010,7 +1028,7 @@ export class GeneticRouterEngine {
 
                     // Calculate price impact
                     const priceImpact = await hop.market.getPriceImpact(
-                        hop.fromToken,
+                        this.canonicalToken(hop.market, hop.fromToken),
                         currentAmount
                     );
                     pathSlippage = pathSlippage.add(priceImpact);
