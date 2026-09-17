@@ -53,6 +53,11 @@ export interface OrderExecutionPath {
   estimatedGas: BigNumber;
   clearingPrice: BigNumber;
   surplus: BigNumber;
+  // When present, the order is filled by splitting the input in PARALLEL across
+  // several same-pair pools (each a single sell->buy hop) rather than a single
+  // sequential route. Used when no one pool can meet the limit but the combined
+  // depth can. inputAmount/outputAmount are the totals across the legs.
+  splitLegs?: Array<{ market: EthMarket; inputAmount: BigNumber; outputAmount: BigNumber }>;
 }
 
 /**
