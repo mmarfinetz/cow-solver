@@ -55,8 +55,15 @@ export class CoWSolverServer {
 
   // Concurrent auction limiting - only process one auction at a time
   // This prevents backlog buildup that causes 175+ second solve times
-  private currentlyProcessing = false;
-  private currentAuctionId: string | null = null;
+  // Bounded concurrency: process up to N auctions at once instead of dropping every
+  // concurrent auction. Prevents unbounded backlog (the original 175s solve times)
+  // while not forfeiting overlapping auctions (e.g. shadow vs prod, or different
+  // networks). Each solve is already deadline-bounded, so a small pool is safe.
+  private activeAuctions = 0;
+  private readonly maxConcurrentAuctions = Math.max(
+    1,
+    parseInt(process.env.MAX_CONCURRENT_AUCTIONS || '3', 10) || 3
+  );
   private droppedAuctions = 0;
 
   constructor(
@@ -269,17 +276,16 @@ export class CoWSolverServer {
 
       // CRITICAL: Concurrent auction limiting
       // Only process one auction at a time to prevent backlog buildup
-      if (this.currentlyProcessing) {
+      if (this.activeAuctions >= this.maxConcurrentAuctions) {
         this.droppedAuctions++;
-        logger.warn(`⏭️ Dropping auction ${auction.id} - already processing ${this.currentAuctionId}`, {
+        logger.warn(`⏭️ Dropping auction ${auction.id} - at capacity (${this.activeAuctions}/${this.maxConcurrentAuctions})`, {
           droppedTotal: this.droppedAuctions
         });
         return res.json({ solutions: [] });
       }
 
-      // Mark as processing
-      this.currentlyProcessing = true;
-      this.currentAuctionId = auction.id;
+      // Reserve a concurrency slot
+      this.activeAuctions++;
 
       logger.info(`🌐 CoW ${envName} auction on ${network}`, {
         auctionId: auction.id,
@@ -385,9 +391,8 @@ export class CoWSolverServer {
           solutions: []
         });
       } finally {
-        // CRITICAL: Reset processing flag to allow next auction
-        this.currentlyProcessing = false;
-        this.currentAuctionId = null;
+        // Release the concurrency slot
+        this.activeAuctions--;
       }
     });
 
@@ -449,14 +454,13 @@ export class CoWSolverServer {
       }
 
       // CRITICAL: Concurrent auction limiting
-      if (this.currentlyProcessing) {
+      if (this.activeAuctions >= this.maxConcurrentAuctions) {
         this.droppedAuctions++;
-        logger.warn(`⏭️ Dropping auction ${auction.id} - already processing ${this.currentAuctionId}`);
+        logger.warn(`⏭️ Dropping auction ${auction.id} - at capacity (${this.activeAuctions}/${this.maxConcurrentAuctions})`);
         return res.json({ solutions: [] });
       }
 
-      this.currentlyProcessing = true;
-      this.currentAuctionId = auction.id;
+      this.activeAuctions++;
 
       logger.info(`🌐 CoW ${envName} auction on ${network}`, {
         auctionId: auction.id,
@@ -507,9 +511,8 @@ export class CoWSolverServer {
           solutions: []
         });
       } finally {
-        // CRITICAL: Reset processing flag
-        this.currentlyProcessing = false;
-        this.currentAuctionId = null;
+        // Release the concurrency slot
+        this.activeAuctions--;
       }
     });
 
@@ -638,7 +641,8 @@ export class CoWSolverServer {
         ...stats,
         // Concurrent auction limiting stats
         droppedAuctions: this.droppedAuctions,
-        currentlyProcessing: this.currentlyProcessing,
+        activeAuctions: this.activeAuctions,
+        maxConcurrentAuctions: this.maxConcurrentAuctions,
         // Reserve preloader stats
         reserveCache: reserveStats ? {
           poolsCached: reserveStats.cacheSize,

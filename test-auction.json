@@ -1,0 +1,24 @@
+{
+  "id": "test-auction-1",
+  "orders": [
+    {
+      "uid": "0x0000000000000000000000000000000000000000000000000000000000000001",
+      "sellToken": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
+      "buyToken": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+      "sellAmount": "1000000000000000000",
+      "buyAmount": "2900000000",
+      "kind": "sell",
+      "partiallyFillable": false
+    }
+  ],
+  "liquidity": [
+    {
+      "kind": "constantProduct",
+      "address": "0x0000000000000000000000000000000000000A01",
+      "tokens": [
+        "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
+        "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
+      ]
+    }
+  ]
+}

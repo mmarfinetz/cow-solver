@@ -41,8 +41,8 @@
     "cow:dev": "node --max-old-space-size=8192 -r ts-node/register src/cow/index.ts",
     "cow:build": "tsc -p tsconfig.cow.json",
     "cow:start": "node --max-old-space-size=8192 build/cow/index.js",
-    "cow:test": "mocha --require ts-node/register 'test/cow/**/*.test.ts' --timeout 30000",
-    "cow:test:arbitrum": "CHAIN_ID=42161 mocha --require ts-node/register 'test/cow/arbitrum.test.ts' --timeout 30000",
+    "cow:test": "mocha 'test/cow/**/*.test.ts'",
+    "cow:test:arbitrum": "CHAIN_ID=42161 mocha 'test/cow/arbitrum.test.ts'",
     "cow:test:integration": "mocha --require ts-node/register 'test/cow/integration.test.ts' --timeout 60000",
     "cow:fetch-auction": "npx ts-node scripts/fetch-real-auction.ts",
     "cow:test-realtime": "./scripts/test-solver-realtime.sh",
@@ -90,12 +90,12 @@
     "pump:test:integration": "mocha --require ts-node/register 'test/pump/integration.test.ts' --timeout 60000"
   },
   "dependencies": {
+    "@coral-xyz/anchor": "^0.30.1",
     "@ethersproject/providers": "5.7.2",
     "@ethersproject/wallet": "5.7.0",
     "@flashbots/ethers-provider-bundle": "0.6.2",
     "@flashbots/matchmaker-ts": "0.6.0",
     "@solana/web3.js": "^1.95.0",
-    "@coral-xyz/anchor": "^0.30.1",
     "@types/express": "^5.0.3",
     "@types/node-fetch": "^2.6.12",
     "axios": "^1.7.9",
@@ -153,6 +153,7 @@
     "solidity-coverage": "^0.8.0",
     "ts-jest": "^29.2.5",
     "ts-node": "^10.9.2",
+    "tsx": "^4.23.13",
     "typechain": "^8.3.0",
     "typescript": ">=4.5.0"
   }
