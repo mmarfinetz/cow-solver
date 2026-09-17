@@ -3210,6 +3210,59 @@ export class CoWAdapter {
   }
 
   /**
+   * Maximize total output by splitting `totalInput` in PARALLEL across same-pair
+   * pools. Output is concave in input, so greedily assigning each chunk to the
+   * pool with the best marginal output is optimal. Each pool is swapped once with
+   * its own allocation, so leg outputs are on the pools' original reserves.
+   */
+  private async splitAcrossAuctionPools(
+    pools: EthMarket[],
+    sellToken: string,
+    buyToken: string,
+    totalInput: BigNumber
+  ): Promise<{ legs: Array<{ market: EthMarket; inputAmount: BigNumber; outputAmount: BigNumber }>; totalOutput: BigNumber } | null> {
+    if (pools.length === 0 || totalInput.lte(0)) return null;
+    const INCREMENTS = 32;
+    const chunk = totalInput.div(INCREMENTS);
+    if (chunk.lte(0)) return null;
+    const remainder = totalInput.sub(chunk.mul(INCREMENTS));
+
+    const alloc = pools.map(() => BigNumber.from(0));
+    const curOut = pools.map(() => BigNumber.from(0));
+
+    for (let k = 0; k < INCREMENTS; k++) {
+      const amt = k === INCREMENTS - 1 ? chunk.add(remainder) : chunk;
+      let best = -1;
+      let bestMarginal = BigNumber.from(-1);
+      for (let i = 0; i < pools.length; i++) {
+        let out: BigNumber;
+        try {
+          out = await pools[i].getTokensOut(sellToken, buyToken, alloc[i].add(amt));
+        } catch {
+          continue;
+        }
+        const marginal = out.sub(curOut[i]);
+        if (marginal.gt(bestMarginal)) {
+          bestMarginal = marginal;
+          best = i;
+        }
+      }
+      if (best < 0) return null;
+      alloc[best] = alloc[best].add(amt);
+      curOut[best] = await pools[best].getTokensOut(sellToken, buyToken, alloc[best]);
+    }
+
+    const legs: Array<{ market: EthMarket; inputAmount: BigNumber; outputAmount: BigNumber }> = [];
+    let totalOutput = BigNumber.from(0);
+    for (let i = 0; i < pools.length; i++) {
+      if (alloc[i].lte(0) || curOut[i].lte(0)) continue;
+      legs.push({ market: pools[i], inputAmount: alloc[i], outputAmount: curOut[i] });
+      totalOutput = totalOutput.add(curOut[i]);
+    }
+    return legs.length > 0 ? { legs, totalOutput } : null;
+  }
+
+  /**
    * Build CoW solution from a liquidity-based order execution
    */
   private async buildLiquiditySolution(
@@ -3268,16 +3321,31 @@ export class CoWAdapter {
     // Construct token path: [sellToken, ...intermediates, buyToken]
     // Use effective sell token (underlying) for routing if aToken was unwrapped
     const routeSellToken = detection.isAToken ? effectiveSellToken : order.sellToken;
-    const tokenPath = this.buildTokenPath(execution.route, routeSellToken, order.buyToken);
 
-    if (tokenPath.length === execution.route.length + 1) {
-      const interactions = await this.computeRouteInteractions(
-        execution.route,
-        tokenPath,
-        execution.inputAmount,
-        liquidityIndex
-      );
-      solution.interactions.push(...interactions);
+    if (execution.splitLegs && execution.splitLegs.length > 0) {
+      // Parallel split: one single-hop sell->buy interaction per pool, each with
+      // its own allocated input. The trade above fulfils the full order; these
+      // interactions together deliver the summed output.
+      for (const leg of execution.splitLegs) {
+        const legInteractions = await this.computeRouteInteractions(
+          [leg.market],
+          [routeSellToken, order.buyToken],
+          leg.inputAmount,
+          liquidityIndex
+        );
+        solution.interactions.push(...legInteractions);
+      }
+    } else {
+      const tokenPath = this.buildTokenPath(execution.route, routeSellToken, order.buyToken);
+      if (tokenPath.length === execution.route.length + 1) {
+        const interactions = await this.computeRouteInteractions(
+          execution.route,
+          tokenPath,
+          execution.inputAmount,
+          liquidityIndex
+        );
+        solution.interactions.push(...interactions);
+      }
     }
 
     // Calculate score according to CoW Protocol spec
@@ -4108,6 +4176,40 @@ export class CoWAdapter {
                   minBuyAmount: order.minBuyAmountAfterFee.toString()
                 });
                 break;
+              }
+            }
+
+            // No single auction pool met the limit — split the input in PARALLEL
+            // across the same-pair auction pools. Their combined depth can meet a
+            // limit that no single pool can. Deterministic; independent of the GA.
+            if (!settledViaLiquidity.has(order.uid)) {
+              const splitPools = markets.filter(m =>
+                m.auctionLiquidityIndex !== undefined &&
+                m.tokens.map(t => t.toLowerCase()).includes(buyToken)
+              );
+              if (splitPools.length >= 2) {
+                const split = await this.splitAcrossAuctionPools(splitPools, sellToken, buyToken, inputAmount);
+                if (split && split.totalOutput.gte(order.minBuyAmountAfterFee)) {
+                  const aTokenInfo = aTokenOrderInfo.get(order.uid);
+                  const orderForSolution = aTokenInfo
+                    ? { ...order, sellToken: aTokenInfo.aToken }
+                    : order;
+                  liquiditySettlements.push({
+                    order: orderForSolution,
+                    route: split.legs.map(l => l.market),
+                    inputAmount,
+                    outputAmount: split.totalOutput,
+                    estimatedGas: BigNumber.from(150000).mul(split.legs.length),
+                    clearingPrice: inputAmount.mul(this.PRECISION).div(split.totalOutput),
+                    surplus: split.totalOutput.sub(BigNumber.from(order.buyAmount)),
+                    splitLegs: split.legs
+                  });
+                  settledViaLiquidity.add(order.uid);
+                  logger.info(`✅ Split auction-liquidity settlement (${split.legs.length} pools) for order ${order.uid.substring(0, 10)}...`, {
+                    outputAmount: split.totalOutput.toString(),
+                    minBuyAmount: order.minBuyAmountAfterFee.toString()
+                  });
+                }
               }
             }
           } catch (error) {
