@@ -102,7 +102,7 @@ export const MAINNET_CONFIG: ChainConfig = {
 export const ARBITRUM_CONFIG: ChainConfig = {
   chainId: 42161,
   name: 'arbitrum',
-  rpcUrl: process.env.ARBITRUM_RPC_URL || process.env.ETHEREUM_RPC_URL || '',
+  rpcUrl: process.env.ARBITRUM_RPC_URL || process.env.ETHEREUM_RPC_URL || 'https://arb1.arbitrum.io/rpc',
   tokens: {
     WETH: '0x82aF49447D8a07e3bd95BD0d56f35241523fBab1',
     USDC: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831',    // USDC (native)
