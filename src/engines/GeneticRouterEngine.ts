@@ -575,16 +575,39 @@ export class GeneticRouterEngine {
         // For arbitrage mode: require at least 2 hops for a cycle
         const minLength = targetToken ? 1 : 2;
 
-        // Validate the path ends at the expected destination
-        if (path.length >= minLength) {
-            const lastHop = path[path.length - 1];
-            if (targetToken) {
-                // Routing mode: must end at target token
-                return lastHop.toToken === targetToken ? path : null;
-            } else {
-                // Arbitrage mode: must form cycle back to start
-                return lastHop.toToken === startToken ? path : null;
-            }
+        if (path.length === 0) return null;
+        const lastHop = path[path.length - 1];
+
+        if (targetToken) {
+            // Routing mode: must end at target token
+            return path.length >= minLength && lastHop.toToken === targetToken
+                ? path
+                : null;
+        }
+
+        // Arbitrage mode: the path must form a cycle back to the start token.
+        // A random walk rarely lands back on the start within the hop budget, so
+        // without closing the cycle here every random chromosome was rejected,
+        // leaving the population empty and the GA never running (0 generations).
+        // Close the cycle with a final hop to the start token when that edge
+        // exists; the evaluator then ranks it (a poor cycle simply scores low).
+        if (lastHop.toToken === startToken) {
+            return path.length >= minLength ? path : null;
+        }
+        const closeKey = `${lastHop.toToken}-${startToken}`;
+        const closeMarkets = this.marketsByEdge.get(closeKey);
+        if (closeMarkets && closeMarkets.length > 0) {
+            const market = closeMarkets[Math.floor(Math.random() * closeMarkets.length)];
+            path.push({
+                fromToken: lastHop.toToken,
+                toToken: startToken,
+                market,
+                protocol: market.protocol || "UniswapV2",
+                poolId: market.marketAddress,
+                feeTier: (market as any).feeTier || (market as any)._fee,
+                isSynthetic: (market as any).isSynthetic || false
+            });
+            return path.length >= minLength ? path : null;
         }
 
         return null;
@@ -1111,11 +1134,21 @@ export class GeneticRouterEngine {
             slippage: totalSlippage,
             risk: totalRisk,
             dominates: (other: FitnessVector) => {
-                return (
+                // Proper Pareto dominance: weakly better on every objective AND
+                // strictly better on at least one. Without the strict clause,
+                // equal solutions mutually "dominate", so updateParetoFront
+                // excludes all of them and the front collapses to empty.
+                const weaklyBetter =
                     this.dominatesInObjective(totalSurplus, other.surplus, true) &&
                     this.dominatesInObjective(totalGas, other.gas, false) &&
                     this.dominatesInObjective(totalSlippage, other.slippage, false) &&
-                    totalRisk <= other.risk
+                    totalRisk <= other.risk;
+                if (!weaklyBetter) return false;
+                return (
+                    totalSurplus.gt(other.surplus) ||
+                    totalGas.lt(other.gas) ||
+                    totalSlippage.lt(other.slippage) ||
+                    totalRisk < other.risk
                 );
             }
         };
