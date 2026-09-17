@@ -740,7 +740,10 @@ export class GeneticRouterEngine {
         tradeVolume: BigNumber,
         targetToken?: string
     ): Promise<void> {
-        for (const chromosome of chromosomes) this.preparePlan(chromosome);
+        for (const chromosome of chromosomes) {
+            this.alignSplitRatios(chromosome);
+            this.preparePlan(chromosome);
+        }
         if (!this.quoteService || this.config.evaluateJointPlan) {
             // Fallback to sequential evaluation
             for (const chromosome of chromosomes) {
@@ -980,6 +983,11 @@ export class GeneticRouterEngine {
         let totalGas = BigNumber.from(0);
         let totalSlippage = BigNumber.from(0);
         let totalRisk = 0;
+
+        // Defense-in-depth: guarantee splitRatios line up with paths and sum to 1
+        // before allocating volume, so a length mismatch cannot silently
+        // under-allocate the trade (partial fill -> negative surplus).
+        this.alignSplitRatios(chromosome);
 
         // Evaluate each path with its allocated volume
         for (let pathIdx = 0; pathIdx < chromosome.paths.length; pathIdx++) {
@@ -1352,9 +1360,33 @@ export class GeneticRouterEngine {
     /**
      * Normalize split ratios safely (helper method)
      */
+    /**
+     * Ensure splitRatios has exactly one entry per path and sums to 1.
+     * Pads missing entries and drops extras (which would otherwise cause the
+     * evaluator to allocate only a prefix of the trade volume -> partial fill ->
+     * negative surplus), then normalizes.
+     */
+    private alignSplitRatios(chromosome: Chromosome): void {
+        const n = chromosome.paths.length;
+        if (n === 0) {
+            chromosome.splitRatios = [];
+            return;
+        }
+        if (chromosome.splitRatios.length !== n) {
+            const equal = 1.0 / n;
+            const aligned: number[] = [];
+            for (let i = 0; i < n; i++) {
+                const r = chromosome.splitRatios[i];
+                aligned.push(isFinite(r) && r > 0 ? r : equal);
+            }
+            chromosome.splitRatios = aligned;
+        }
+        this.normalizeSplitRatios(chromosome);
+    }
+
     private normalizeSplitRatios(chromosome: Chromosome): void {
         if (chromosome.splitRatios.length === 0) return;
-        
+
         const sum = chromosome.splitRatios.reduce((a, b) => a + b, 0);
         
         if (!isFinite(sum) || sum <= 0) {

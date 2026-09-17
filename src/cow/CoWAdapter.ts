@@ -690,7 +690,16 @@ export class CoWAdapter {
       const tokenLower = token.toLowerCase();
       const markets = this.cachedMarketsByToken[tokenLower];
       if (markets && markets.length > 0) {
-        const limitedMarkets = markets.slice(0, COW_SOLVER_THRESHOLDS.MAX_PAIRS_PER_TOKEN || 10);
+        // Always keep auction-provided pools (they carry an auctionLiquidityIndex and
+        // fresh reserves, and are the only pools we can emit valid interactions for).
+        // Without this, the per-token cap can drop the exact pool the auction handed us.
+        const cap = COW_SOLVER_THRESHOLDS.MAX_PAIRS_PER_TOKEN || 10;
+        const auctionPools = markets.filter(m => m.auctionLiquidityIndex !== undefined);
+        const otherPools = markets.filter(m => m.auctionLiquidityIndex === undefined);
+        const limitedMarkets = [
+          ...auctionPools,
+          ...otherPools.slice(0, Math.max(0, cap - auctionPools.length))
+        ];
         relevantMarkets[tokenLower] = limitedMarkets;
         tokensWithLiquidity.push(tokenLower);
         // Track access for LRU eviction
@@ -2429,8 +2438,14 @@ export class CoWAdapter {
           continue;
         }
 
-        // Only add if we're under the per-token limit
-        if (marketsByToken[tokenKey].length < this.MAX_MARKETS_PER_TOKEN) {
+        // Auction-provided pools (identified by auctionLiquidityIndex) are the only
+        // pools we can emit valid interactions for, so they must never be dropped by
+        // the per-token cap. Insert them at the front so they also survive later
+        // slicing; other (cached) pools still respect MAX_MARKETS_PER_TOKEN.
+        if (pool.auctionLiquidityIndex !== undefined) {
+          marketsByToken[tokenKey].unshift(market);
+          addedToTokens++;
+        } else if (marketsByToken[tokenKey].length < this.MAX_MARKETS_PER_TOKEN) {
           marketsByToken[tokenKey].push(market);
           addedToTokens++;
         }
@@ -2681,6 +2696,82 @@ export class CoWAdapter {
   }
 
   /**
+   * Resolve the external (WETH-normalized) price of the buy token used for
+   * internal solution scoring. Returns null when no real price is available so
+   * callers avoid fabricating a 1:1 price, which silently mis-ranks solutions
+   * (e.g. a 6-decimal token scored at 1:1 vs ETH is under-valued ~1e12x, while
+   * an 18-decimal token is treated as if it were ETH). CoW re-scores solutions
+   * authoritatively from auction reference prices, so an unpriced solution is
+   * scored 0 (sorts last among ours) rather than dropped.
+   */
+  private resolveBuyTokenPrice(
+    externalPrices: Map<string, BigNumber>,
+    buyToken: string,
+    context: string
+  ): BigNumber | null {
+    const price = externalPrices.get(buyToken.toLowerCase());
+    if (!price) {
+      logger.warn(`No external price for buy token ${buyToken.substring(0, 10)}…; scoring 0 (${context})`);
+      return null;
+    }
+    return price;
+  }
+
+  /**
+   * Drop solutions that would be rejected or revert on settlement, using checks
+   * that need no RPC and are therefore safe to run under the auction deadline:
+   *  - a trade referencing an order that is not in the auction,
+   *  - a trade whose executed amount exceeds the order's sell amount,
+   *  - a negative score (negative surplus — a losing / invalid settlement).
+   *
+   * NOTE: a faithful on-chain `settle()` simulation requires an authorized solver
+   * key (or Tenderly state overrides) because the CoW Settlement contract restricts
+   * `settle` to allow-listed solvers. That belongs at the infra layer; this is the
+   * deadline-safe subset that catches the malformed / negative cases we can build.
+   * When a solver key/Tenderly endpoint is configured, extend this to callStatic the
+   * encoded settlement and drop reverting solutions.
+   */
+  private filterInvalidSolutions(solutions: CoWSolution[], auction: CoWAuction): CoWSolution[] {
+    const ordersByUid = new Map(auction.orders.map(o => [o.uid, o]));
+
+    return solutions.filter(solution => {
+      for (const trade of solution.trades || []) {
+        const order = ordersByUid.get(trade.order);
+        if (!order) {
+          logger.warn(`🚫 Dropping solution ${solution.id}: trade references unknown order ${String(trade.order).substring(0, 10)}…`);
+          return false;
+        }
+        // A fulfillment can never execute more than the order's sell amount.
+        try {
+          if (
+            trade.kind === 'fulfillment' &&
+            order.kind === 'sell' &&
+            trade.executedAmount &&
+            BigNumber.from(trade.executedAmount).gt(BigNumber.from(order.sellAmount))
+          ) {
+            logger.warn(`🚫 Dropping solution ${solution.id}: executedAmount exceeds order sellAmount`);
+            return false;
+          }
+        } catch {
+          // Non-numeric amounts are handled elsewhere; don't drop on parse errors.
+        }
+      }
+
+      // Negative score => negative surplus => a losing / invalid settlement.
+      try {
+        if (solution.score && BigNumber.from(solution.score).lt(0)) {
+          logger.warn(`🚫 Dropping solution ${solution.id}: negative score ${solution.score}`);
+          return false;
+        }
+      } catch {
+        // Leave non-numeric scores to the ranking step.
+      }
+
+      return true;
+    });
+  }
+
+  /**
    * Build CoW solution from a Coincidence of Wants
    */
   private buildCoWSolution(
@@ -2736,8 +2827,11 @@ export class CoWAdapter {
     // Score = sum of (user_surplus + protocol_fees) * external_price
     // For buy orders: multiply by limit_price as per CIP-65
     // IMPORTANT: Gas is NOT part of score formula - CoW Protocol handles gas separately
-    const sellTokenPrice = externalPrices.get(cow.sellOrder.sellToken.toLowerCase()) || this.PRECISION;
-    const buyTokenPrice = externalPrices.get(cow.sellOrder.buyToken.toLowerCase()) || this.PRECISION;
+    const buyTokenPrice = this.resolveBuyTokenPrice(externalPrices, cow.sellOrder.buyToken, 'cow-match');
+    if (!buyTokenPrice) {
+      solution.score = '0';
+      return solution;
+    }
 
     // For sell order: surplus is in buy token, Score = surplus * p(buyToken)
     const sellOrderScore = cow.sellOrderSurplus
@@ -3189,11 +3283,13 @@ export class CoWAdapter {
     // Calculate score according to CoW Protocol spec
     // For sell orders: score = surplus * buy_token_price
     // For buy orders: score = surplus * buy_token_price * limit_price
-    const buyTokenPrice = externalPrices.get(order.buyToken.toLowerCase()) || this.PRECISION;
+    const buyTokenPrice = this.resolveBuyTokenPrice(externalPrices, order.buyToken, 'liquidity-route');
 
     let score: BigNumber;
 
-    if (order.kind === 'sell') {
+    if (!buyTokenPrice) {
+      score = BigNumber.from(0);
+    } else if (order.kind === 'sell') {
       // Surplus is already in buy token
       score = execution.surplus.mul(buyTokenPrice).div(this.PRECISION);
     } else {
@@ -3325,11 +3421,13 @@ export class CoWAdapter {
     }
 
     // Calculate score according to CoW Protocol spec
-    const buyTokenPrice = externalPrices.get(order.buyToken.toLowerCase()) || this.PRECISION;
+    const buyTokenPrice = this.resolveBuyTokenPrice(externalPrices, order.buyToken, 'split-route');
 
     let score: BigNumber;
 
-    if (order.kind === 'sell') {
+    if (!buyTokenPrice) {
+      score = BigNumber.from(0);
+    } else if (order.kind === 'sell') {
       // Surplus is already in buy token
       score = splitRoute.surplus.mul(buyTokenPrice).div(this.PRECISION);
     } else {
@@ -3966,7 +4064,62 @@ export class CoWAdapter {
       logger.debug(`Chunked routing: ${liquiditySettlements.length}/${ordersToRoute.length} orders routed`);
 
       const settledViaLiquidity = new Set(liquiditySettlements.map(s => s.order.uid));
-      const unsettledOrders = routingOrders.filter(order => !settledViaLiquidity.has(order.uid));
+      let unsettledOrders = routingOrders.filter(order => !settledViaLiquidity.has(order.uid));
+
+      // DIRECT AUCTION-LIQUIDITY FALLBACK: settle any still-unsettled order directly
+      // off a single auction-provided pool. This is deterministic and does not depend
+      // on the GA, which routes over cached pools and can converge on poor multi-hop
+      // routes even when the auction handed us a clean pool for the pair. Only pools
+      // that carry an auctionLiquidityIndex are usable (they emit valid interactions).
+      if (unsettledOrders.length > 0) {
+        for (const order of unsettledOrders) {
+          try {
+            const sellToken = order.sellToken.toLowerCase();
+            const buyToken = order.buyToken.toLowerCase();
+            const inputAmount = BigNumber.from(order.sellAmount).sub(order.feeAmount);
+            if (inputAmount.lte(0)) continue;
+
+            const markets = marketsByToken[sellToken] || [];
+            for (const directMarket of markets) {
+              if (directMarket.auctionLiquidityIndex === undefined) continue;
+              if (!directMarket.tokens.map(t => t.toLowerCase()).includes(buyToken)) continue;
+
+              const buyAmount = await directMarket.getTokensOut(sellToken, buyToken, inputAmount);
+              if (buyAmount.gt(0) && buyAmount.gte(order.minBuyAmountAfterFee)) {
+                // Restore aToken sellToken (if substituted) so solution building can
+                // add the unwrap pre-interaction.
+                const aTokenInfo = aTokenOrderInfo.get(order.uid);
+                const orderForSolution = aTokenInfo
+                  ? { ...order, sellToken: aTokenInfo.aToken }
+                  : order;
+
+                liquiditySettlements.push({
+                  order: orderForSolution,
+                  route: [directMarket],
+                  inputAmount,
+                  outputAmount: buyAmount,
+                  estimatedGas: BigNumber.from(150000),
+                  clearingPrice: inputAmount.mul(this.PRECISION).div(buyAmount),
+                  surplus: buyAmount.sub(BigNumber.from(order.buyAmount))
+                });
+                settledViaLiquidity.add(order.uid);
+                logger.info(`✅ Direct auction-liquidity settlement for order ${order.uid.substring(0, 10)}...`, {
+                  outputAmount: buyAmount.toString(),
+                  minBuyAmount: order.minBuyAmountAfterFee.toString()
+                });
+                break;
+              }
+            }
+          } catch (error) {
+            logger.debug(`Direct auction-liquidity settlement failed for ${order.uid.substring(0, 10)}...`, {
+              error: error instanceof Error ? error.message : String(error)
+            });
+          }
+        }
+
+        // Recompute the unsettled set after direct auction-liquidity settlement
+        unsettledOrders = routingOrders.filter(order => !settledViaLiquidity.has(order.uid));
+      }
 
       // EMERGENCY FALLBACK: If both GA and direct routing returned 0, try simple 1-hop routing for top orders
       // This ensures we always submit *something* rather than returning empty solutions
@@ -3988,20 +4141,29 @@ export class CoWAdapter {
           try {
             // Try finding a single direct market pair
             // NOTE: order.sellToken is already transformed to underlying for aTokens
+            // Prefer markets carrying an auctionLiquidityIndex so we can emit valid
+            // interactions; only those produce a settleable solution.
             const sellMarkets = this.cachedMarketsByToken[order.sellToken.toLowerCase()] || [];
-            const directMarket = sellMarkets.find(m =>
+            const directMatches = sellMarkets.filter(m =>
               m.tokens.map(t => t.toLowerCase()).includes(order.buyToken.toLowerCase())
             );
+            const directMarket = directMatches.find(m => m.auctionLiquidityIndex !== undefined)
+              || directMatches[0];
 
             if (directMarket) {
-              const sellAmount = BigNumber.from(order.sellAmount);
-              const buyAmount = await directMarket.getTokensOut(
-                order.sellToken,
-                order.buyToken,
-                sellAmount
-              );
+              // Route the post-fee amount, matching how the order actually executes.
+              const sellAmount = BigNumber.from(order.sellAmount).sub(order.feeAmount);
+              const buyAmount = sellAmount.gt(0)
+                ? await directMarket.getTokensOut(
+                    order.sellToken,
+                    order.buyToken,
+                    sellAmount
+                  )
+                : BigNumber.from(0);
 
-              if (buyAmount.gt(BigNumber.from(order.buyAmount))) {
+              // Accept when the order's limit is met (surplus >= 0), not the raw
+              // buyAmount only. The prior `> buyAmount` test rejected exact-limit fills.
+              if (buyAmount.gt(0) && buyAmount.gte(order.minBuyAmountAfterFee)) {
                 // Restore original aToken sellToken for solution building
                 const aTokenInfo = aTokenOrderInfo.get(order.uid);
                 const orderForSolution = aTokenInfo
@@ -4177,7 +4339,35 @@ export class CoWAdapter {
         }
       }
 
-      // Step 5: Sort by score descending
+      // Step 5-pre: Drop solutions that would revert / underdeliver (deadline-safe
+      // subset of a full on-chain settlement simulation; see filterInvalidSolutions).
+      const beforeFilter = solutions.length;
+      solutions = this.filterInvalidSolutions(solutions, auction);
+      if (solutions.length !== beforeFilter) {
+        logger.info(`Solution validation dropped ${beforeFilter - solutions.length}/${beforeFilter} solutions`);
+      }
+
+      // Step 5a: Deduplicate identical solutions. Several independent code paths
+      // (direct-quote routing, the direct auction-liquidity fallback, and the
+      // GA-dropped fallback) can each build the same settlement for an order,
+      // producing byte-identical solutions that only differ by id.
+      const solutionSignature = (s: CoWSolution): string => JSON.stringify({
+        trades: (s.trades || [])
+          .map(t => `${t.order}:${t.kind}:${t.executedAmount}:${t.fee ?? ''}`)
+          .sort(),
+        interactions: s.interactions || [],
+        preInteractions: s.preInteractions || [],
+        prices: s.prices || {}
+      });
+      const seenSignatures = new Set<string>();
+      solutions = solutions.filter(s => {
+        const sig = solutionSignature(s);
+        if (seenSignatures.has(sig)) return false;
+        seenSignatures.add(sig);
+        return true;
+      });
+
+      // Step 5b: Sort by score descending
       solutions.sort((a, b) => {
         const scoreA = BigNumber.from(a.score || '0');
         const scoreB = BigNumber.from(b.score || '0');
@@ -4190,6 +4380,10 @@ export class CoWAdapter {
       if (solutions.length > MAX_SOLUTIONS) {
         solutions = solutions.slice(0, MAX_SOLUTIONS);
       }
+
+      // Reassign contiguous ids after dedup/sort/cap so solution ids are stable
+      // and unique in the response.
+      solutions.forEach((s, idx) => { s.id = idx; });
 
       const elapsed = Date.now() - startTime;
       logger.info(`Auction ${auction.id}: ${solutions.length} solutions in ${elapsed}ms`);
