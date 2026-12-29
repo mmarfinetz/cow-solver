@@ -1,3 +1,5 @@
+import { CompetitionReplay } from './research/CompetitionReplay';
+import { ArbitrumPoolReader } from './research/ArbitrumPoolReader';
 import { ethers } from 'ethers';
 import { CoWSolverServer } from './server';
 import logger from '../utils/logger';
@@ -209,6 +211,12 @@ async function main() {
     );
 
     await server.start();
+
+    if (process.env.REPLAY_ENABLED === 'true' && arbitrumProvider) {
+      const replay = new CompetitionReplay(new ArbitrumPoolReader(arbitrumProvider), undefined, undefined, undefined, () => server.isSolving());
+      server.setReplay(replay);
+      replay.start().catch(err => logger.error('Competition replay failed to start', { error: String(err) }));
+    }
 
     // Log RPC usage stats every 5 minutes
     setInterval(() => {

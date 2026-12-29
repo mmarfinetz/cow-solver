@@ -243,7 +243,7 @@ function createV2MarketFromPool(
     [pool.token0, pool.token1],
     protocol,
     tokenAddress,
-    pool.fee,
+    v2FeeBps(pool),
     pool.reserve0,
     pool.reserve1
   );
@@ -467,6 +467,14 @@ function buildMarketsByToken(poolIndex: PoolIndex): MarketsByToken {
 }
 
 /**
+ * V2 pool fee in basis points. The index stores Camelot fees as the contract
+ * does, out of 100000 (300 = 0.3%), and every other V2 fee in basis points.
+ */
+export function v2FeeBps(pool: { dex: string; fee: number }): number {
+  return pool.dex === 'camelot' ? pool.fee / 10 : pool.fee;
+}
+
+/**
  * Preloaded V2-style market (SushiSwap, Camelot)
  * Contains reserves from the pool index without requiring RPC calls.
  * Supports live reserve fetching when provider is available.
@@ -576,7 +584,7 @@ class PreloadedV2Market implements EthMarket {
   }
 
   async getTradingFee(): Promise<BigNumber> {
-    return BigNumber.from(this._fee * 10); // Convert to basis points * 10
+    return BigNumber.from(Math.round(this._fee * 10)); // Convert to basis points * 10
   }
 
   async updateReserves(): Promise<void> {
@@ -599,11 +607,10 @@ class PreloadedV2Market implements EthMarket {
     const reserveIn = this._reserves[indexIn];
     const reserveOut = this._reserves[indexOut];
 
-    // Constant product formula with fee
-    const feeNumerator = 10000 - this._fee;
-    const amountInWithFee = amountIn.mul(feeNumerator);
+    // Constant product formula with fee, in units of 1/100000 so tenths of a basis point survive
+    const amountInWithFee = amountIn.mul(100000 - Math.round(this._fee * 10));
     const numerator = amountInWithFee.mul(reserveOut);
-    const denominator = reserveIn.mul(10000).add(amountInWithFee);
+    const denominator = reserveIn.mul(100000).add(amountInWithFee);
     return numerator.div(denominator);
   }
 

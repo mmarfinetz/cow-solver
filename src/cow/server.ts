@@ -11,6 +11,7 @@ import { SolverWebSocketServer } from './monitoring/WebSocketServer';
 import { solverMetrics } from './monitoring/SolverMetrics';
 import { auctionLogger, AuctionLogEntry, NotifyLogEntry } from './utils/AuctionLogger';
 import { orderflowRecorder } from './research';
+import { CompetitionReplay } from './research/CompetitionReplay';
 import { MarketsByToken } from '../types';
 import { isPoolIndexLoaded, getPoolIndex, getCachedMarketsByToken, getLoadTimeMs } from './pools/PoolIndexLoader';
 
@@ -65,6 +66,10 @@ export class CoWSolverServer {
     parseInt(process.env.MAX_CONCURRENT_AUCTIONS || '3', 10) || 3
   );
   private droppedAuctions = 0;
+  private replay?: CompetitionReplay;
+
+  setReplay(replay: CompetitionReplay): void { this.replay = replay; }
+  isSolving(): boolean { return this.activeAuctions > 0; }
 
   constructor(
     providers: Map<string, ethers.providers.Provider>,
@@ -694,6 +699,11 @@ export class CoWSolverServer {
         },
         timestamp: new Date().toISOString()
       });
+    });
+
+    // Practice results against finished auctions
+    this.app.get('/replay', (req: Request, res: Response) => {
+      res.json(this.replay ? this.replay.summary() : { enabled: false, enable: 'Set REPLAY_ENABLED=true' });
     });
 
     // Debug endpoint - shows pool index status and file paths

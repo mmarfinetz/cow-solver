@@ -1,0 +1,182 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import { BigNumber } from 'ethers';
+import { MarketsByToken } from '../../types';
+import { ParsedOrder } from '../OrderSettlementEngine';
+import { LocalSearchRouter, RoutedPlan, scalePlan } from '../routing/LocalSearchRouter';
+import { PoolReader } from './ArbitrumPoolReader';
+import logger from '../../utils/logger';
+
+const E18 = BigNumber.from(10).pow(18);
+const BASE_GAS = 200000; // settlement overhead plus one trade
+const GAS_PER_SWAP = 130000;
+
+interface ApiTrade { id: string; sellAmount: string; buyAmount: string; sellToken: string; buyToken: string }
+interface ApiSolution { solverAddress: string; score: string; ranking: number; isWinner: boolean; orders: ApiTrade[] }
+export interface Competition { auctionId: number; auctionStartBlock: number; auction: { orders: string[]; prices: Record<string, string> }; solutions: ApiSolution[] }
+export interface ApiOrder { uid: string; sellAmount: string; buyAmount: string; sellToken: string; buyToken: string; kind: 'sell' | 'buy'; partiallyFillable: boolean; class?: string }
+
+export interface ReplayAttempt { score: string; rank: number; gapBps: number; swaps: number; pools: string[]; netAmount: string }
+export interface ReplayRow {
+  time: string; auctionId: number; block: number; order: string; kind: string; sellToken: string; buyToken: string;
+  valueEth: number; bids: number; best: string; second: string | null;
+  /** Our formula applied to the best rival bid equals its published score. */
+  formulaMatches: boolean;
+  v2: ReplayAttempt | null; v2v3: ReplayAttempt | null; note?: string;
+}
+
+/** Score of a trade as CoW computes it: surplus over the limit price, in wei. */
+export function tradeScore(order: ApiOrder, sell: BigNumber, buy: BigNumber, buyPrice: BigNumber): BigNumber {
+  const S = BigNumber.from(order.sellAmount), B = BigNumber.from(order.buyAmount);
+  if (order.kind === 'sell') return buy.sub(sell.mul(B).add(S).sub(1).div(S)).mul(buyPrice).div(E18);
+  return buy.mul(S).div(B).sub(sell).mul(B).div(S).mul(buyPrice).div(E18);
+}
+
+/**
+ * Practice runs against finished auctions. For each one it reads pools at the
+ * auction's starting block, routes the orders rivals bid on, and records where
+ * our score would have ranked. It never submits anything.
+ */
+export class CompetitionReplay {
+  private lastId = 0;
+  private busy = false;
+  private stopped = false;
+  private rows: ReplayRow[] = [];
+  private errors = 0;
+  private lastError = '';
+  private auctions = 0;
+  private bytes = 0;
+  private readonly maxBytes = (Number(process.env.REPLAY_MAX_MB) || 200) * 1024 * 1024;
+
+  constructor(private pools: PoolReader, private api = 'https://api.cow.fi/arbitrum_one', private dir = 'data/research/replay',
+    private get: (url: string) => Promise<any> = getJson, private isBusy: () => boolean = () => false) {}
+
+  async start(intervalMs = Number(process.env.REPLAY_INTERVAL_MS) || 15000): Promise<void> {
+    await this.load();
+    logger.info(`Competition replay started, every ${intervalMs / 1000}s, ${this.rows.length} earlier results loaded`);
+    setInterval(() => { void this.tick(); }, Math.max(5000, intervalMs));
+  }
+
+  async tick(): Promise<void> {
+    if (this.busy || this.stopped || this.isBusy()) return; // live auctions come first
+    this.busy = true;
+    try {
+      const c: Competition = await this.get(`${this.api}/api/v2/solver_competition/latest`);
+      if (c.auctionId === this.lastId) return;
+      this.lastId = c.auctionId;
+      const rows = await this.replay(c);
+      this.auctions++;
+      await this.save(rows);
+      for (const r of rows) logger.info(`[Replay] auction ${r.auctionId} ${r.valueEth.toFixed(3)} ETH: V2 ${where(r.v2, r)}, V2+V3 ${where(r.v2v3, r)}${r.note ? ` (${r.note})` : ''}`);
+    } catch (e) {
+      this.errors++; this.lastError = e instanceof Error ? e.message.slice(0, 200) : String(e);
+      logger.warn(`[Replay] ${this.lastError}`);
+    } finally { this.busy = false; }
+  }
+
+  async replay(c: Competition): Promise<ReplayRow[]> {
+    const prices = new Map(Object.entries(c.auction.prices).map(([k, v]) => [k.toLowerCase(), BigNumber.from(v)] as [string, BigNumber]));
+    // Bids on one order alone are the only ones directly comparable with ours.
+    const byOrder = new Map<string, ApiSolution[]>();
+    for (const s of c.solutions) if (s.orders.length === 1) byOrder.set(s.orders[0].id, [...(byOrder.get(s.orders[0].id) || []), s]);
+    const gasPrice = await this.pools.gasPrice(), rows: ReplayRow[] = [];
+
+    for (const [uid, bids] of [...byOrder].slice(0, 6)) {
+      const order: ApiOrder = await this.get(`${this.api}/api/v1/orders/${uid}`);
+      bids.sort((a, b) => (BigNumber.from(b.score).gt(a.score) ? 1 : -1));
+      const top = bids[0], t = top.orders[0], sellToken = t.sellToken.toLowerCase(), buyToken = t.buyToken.toLowerCase();
+      const pb = prices.get(buyToken), ps = prices.get(sellToken);
+      const row: ReplayRow = {
+        time: new Date().toISOString(), auctionId: c.auctionId, block: c.auctionStartBlock, order: uid, kind: order.kind, sellToken, buyToken,
+        valueEth: 0, bids: bids.length, best: top.score, second: bids[1]?.score || null, formulaMatches: false, v2: null, v2v3: null,
+      };
+      rows.push(row);
+      if (!pb || !ps) { row.note = 'no reference price'; continue; }
+      const value = BigNumber.from(t.sellAmount).mul(ps).div(E18); row.valueEth = num(value) / 1e18;
+      const diff = tradeScore(order, BigNumber.from(t.sellAmount), BigNumber.from(t.buyAmount), pb).sub(top.score).abs();
+      row.formulaMatches = diff.lte(BigNumber.from(top.score).div(1e6).add(10));
+
+      const pools = await this.pools.read(sellToken, buyToken, c.auctionStartBlock);
+      const attempt = async (m: MarketsByToken): Promise<ReplayAttempt | null> => {
+        const router = new LocalSearchRouter({ timeBudgetMs: 300, gasPerSwap: GAS_PER_SWAP });
+        router.setGasContext(gasPrice, prices);
+        const fill = await route(router, order, t, m); if (!fill) return null;
+        const exact = await this.pools.verify(fill.plan, c.auctionStartBlock); if (!exact) return null;
+        const swaps = fill.plan.legs.reduce((a, l) => a + l.path.length, 0), gasWei = gasPrice.mul(BASE_GAS + GAS_PER_SWAP * swaps);
+        // The solver has to recover gas from the trade, as rivals' bids already do.
+        const score = order.kind === 'sell'
+          ? tradeScore(order, fill.plan.input, exact.sub(gasWei.mul(E18).div(pb)), pb)
+          : exact.lt(t.buyAmount) ? null : tradeScore(order, fill.plan.input.add(gasWei.mul(E18).div(ps)), BigNumber.from(t.buyAmount), pb);
+        if (!score) return null;
+        return {
+          score: score.toString(), rank: 1 + bids.filter(b => BigNumber.from(b.score).gt(score)).length,
+          gapBps: num(BigNumber.from(top.score).sub(score)) / num(value) * 1e4, swaps,
+          pools: fill.plan.legs.map(l => l.path.map(p => p.protocol).join('>')), netAmount: (order.kind === 'sell' ? exact : fill.plan.input).toString(),
+        };
+      };
+      row.v2 = await attempt(pools.v2);
+      row.v2v3 = await attempt(pools.all);
+      if (!row.v2v3) row.note = `no route (${pools.v2Count} V2, ${pools.v3Count} V3 pools)`;
+    }
+    return rows;
+  }
+
+  summary() {
+    const part = (k: 'v2' | 'v2v3') => {
+      const done = this.rows.filter(r => r[k]), gaps = done.map(r => (r[k] as ReplayAttempt).gapBps).sort((a, b) => a - b);
+      return {
+        routed: done.length, wouldWin: done.filter(r => (r[k] as ReplayAttempt).rank === 1).length,
+        validBids: done.filter(r => !(r[k] as ReplayAttempt).score.startsWith('-')).length,
+        medianGapBps: gaps.length ? Number(gaps[Math.floor(gaps.length / 2)].toFixed(3)) : null,
+      };
+    };
+    return {
+      auctionsThisRun: this.auctions, orders: this.rows.length, formulaMatches: this.rows.filter(r => r.formulaMatches).length,
+      v2: part('v2'), v2v3: part('v2v3'), errors: this.errors, lastError: this.lastError, stopped: this.stopped, recent: this.rows.slice(-20),
+    };
+  }
+
+  private async load(): Promise<void> {
+    try {
+      await fs.promises.mkdir(this.dir, { recursive: true });
+      for (const f of (await fs.promises.readdir(this.dir)).filter(x => x.endsWith('.jsonl')).sort()) {
+        const text = await fs.promises.readFile(path.join(this.dir, f), 'utf8'); this.bytes += text.length;
+        for (const line of text.split('\n')) if (line) try { this.keep(JSON.parse(line)); } catch { /* half-written last line */ }
+      }
+    } catch (e) { logger.warn(`[Replay] could not read earlier results: ${e instanceof Error ? e.message : String(e)}`); }
+  }
+  private keep(r: ReplayRow) { this.rows.push(r); if (this.rows.length > 20000) this.rows.shift(); }
+  private async save(rows: ReplayRow[]): Promise<void> {
+    if (rows.length === 0) return;
+    rows.forEach(r => this.keep(r));
+    const text = rows.map(r => JSON.stringify(r) + '\n').join('');
+    if (this.bytes + text.length > this.maxBytes) { this.stopped = true; logger.warn('[Replay] size limit reached, stopped'); return; }
+    await fs.promises.mkdir(this.dir, { recursive: true });
+    await fs.promises.appendFile(path.join(this.dir, `${new Date().toISOString().slice(0, 10)}.jsonl`), text);
+    this.bytes += text.length;
+  }
+}
+
+/** Same size as the rival bid, so partially filled orders compare like for like. */
+async function route(router: LocalSearchRouter, order: ApiOrder, t: ApiTrade, m: MarketsByToken): Promise<{ plan: RoutedPlan } | null> {
+  if (order.kind === 'sell') { const plan = await router.route(t.sellToken, t.buyToken, BigNumber.from(t.sellAmount), m); return plan ? { plan } : null; }
+  const want = BigNumber.from(t.buyAmount), max = want.mul(order.sellAmount).div(order.buyAmount);
+  const parsed = {
+    uid: order.uid, sellToken: t.sellToken.toLowerCase(), buyToken: t.buyToken.toLowerCase(), sellAmount: max, buyAmount: want, kind: 'buy', limitPrice: want.mul(E18).div(max),
+    partiallyFillable: order.partiallyFillable, validTo: 0, owner: '', feeAmount: BigNumber.from(0), minBuyAmountAfterFee: want, maxSellAmountAfterFee: max,
+  } as ParsedOrder;
+  const r = await router.findOptimalRoute(parsed, m); if (!r) return null;
+  const legs = r.routes.map(x => ({ path: x.path, tokens: tokensOf(x.path, parsed.sellToken), input: x.inputAmount, output: x.outputAmount }));
+  // A hair more input covers rounding between the search and the exact quote.
+  const plan = await scalePlan({ legs, input: r.totalInput, output: r.totalOutput, gas: 0, evaluations: 0 }, r.totalInput.mul(1000001).div(1000000).add(1));
+  return plan ? { plan } : null;
+}
+function tokensOf(p: { tokens: string[] }[], from: string): string[] { const out = [from]; for (const m of p) out.push(m.tokens.find(t => t !== out[out.length - 1]) as string); return out; }
+function num(b: BigNumber): number { return parseFloat(b.toString()); }
+function where(a: ReplayAttempt | null, r: ReplayRow) { return a ? `rank ${a.rank}/${r.bids + 1}, ${a.gapBps.toFixed(2)} bps behind` : 'no route'; }
+
+async function getJson(url: string): Promise<any> {
+  const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(10000) });
+  if (!res.ok) throw new Error(`${res.status} from ${new URL(url).pathname.slice(0, 60)}`);
+  return res.json();
+}
