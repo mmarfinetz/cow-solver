@@ -44,6 +44,18 @@ describe('Competition replay', () => {
     const lose = await run('170400000000000000000000'); expect(lose.s.recent[0].v2v3!.rank).to.equal(17); expect(lose.s.v2v3.validBids).to.equal(0);
   });
 
+  it('routes native ETH orders through WETH pools, for sells and buys', async () => {
+    const U = '0xaf88d065e77c8cc2239327c5edb3a432268e5831', W = '0x82af49447d8a07e3bd95bd0d56f35241523fbab1', ETH = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE';
+    const m: any = { marketAddress: '0x1', tokens: [U, W], protocol: 'test', getTokensOut: async (_i: string, _o: string, x: BigNumber) => x.mul(bn(10).pow(12)).div(1500) };
+    const reader = { read: async (a: string, b: string) => { expect([a, b]).to.deep.equal([U, W]); const all = { [U]: [m], [W]: [m] }; return { v2: all, all, v2Count: 1, v3Count: 0 }; }, verify: async (p: any) => p.output, gasPrice: async () => bn(0) };
+    for (const kind of ['sell', 'buy'] as const) {
+      const [sa, ba] = kind === 'sell' ? ['1500000000', '990000000000000000'] : ['1515000000', '1000000000000000000'], t = { id: '0x1', sellToken: U, buyToken: ETH, sellAmount: '1500000000', buyAmount: '1000000000000000000' };
+      const c: any = { auctionId: 1, auctionStartBlock: 5, auction: { orders: [], prices: { [U]: '666666666666666666666666666', [ETH]: '1000000000000000000' } }, solutions: [{ solverAddress: 'a', score: '1', ranking: 1, isWinner: true, orders: [t] }] };
+      const [row] = await new CompetitionReplay(reader as any, 'x', os.tmpdir(), async () => ({ uid: '0x1', sellToken: U, buyToken: ETH, sellAmount: sa, buyAmount: ba, kind, partiallyFillable: false })).replay(c);
+      expect(row.v2v3!.rank).to.equal(1); expect(Number(row.v2v3!.score) / 1e18).to.be.closeTo(0.01, 0.0002);
+    }
+  });
+
   it('stops asking after a rate limit until the pause ends', async () => {
     let calls = 0; const r = new CompetitionReplay({} as any, 'x', os.tmpdir(), async () => { calls++; throw new RateLimited(300000); });
     await r.tick(); await r.tick(); await r.tick();

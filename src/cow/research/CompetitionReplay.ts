@@ -4,7 +4,7 @@ import { BigNumber } from 'ethers';
 import { MarketsByToken } from '../../types';
 import { ParsedOrder } from '../OrderSettlementEngine';
 import { LocalSearchRouter, RoutedPlan, scalePlan } from '../routing/LocalSearchRouter';
-import { PoolReader } from './ArbitrumPoolReader';
+import { PoolReader, HUBS } from './ArbitrumPoolReader';
 import logger from '../../utils/logger';
 
 const E18 = BigNumber.from(10).pow(18);
@@ -159,15 +159,15 @@ export class CompetitionReplay {
     const value = BigNumber.from(t.sellAmount).mul(ps).div(E18); row.valueEth = num(value) / 1e18;
     const shown = tradeScore(order, BigNumber.from(t.sellAmount), BigNumber.from(t.buyAmount), pb);
     if (!value.isZero()) row.feeBps = num(BigNumber.from(top.score).sub(shown)) / num(value) * 1e4;
-    if (sellToken === buyToken) { row.note = 'same token on both sides'; return; }
+    if (poolToken(sellToken) === poolToken(buyToken)) { row.note = 'same token on both sides'; return; }
 
-    const pools = await this.pools.read(sellToken, buyToken, c.auctionStartBlock);
+    const pools = await this.pools.read(poolToken(sellToken), poolToken(buyToken), c.auctionStartBlock);
     const attempt = async (m: MarketsByToken): Promise<ReplayAttempt | null> => {
       const router = new LocalSearchRouter({ timeBudgetMs: 300, gasPerSwap: GAS_PER_SWAP, yieldNow: async () => {
         await new Promise(resolve => setImmediate(resolve));
         if (this.isBusy()) throw new Interrupted();
       } });
-      router.setGasContext(gasPrice, prices);
+      router.setGasContext(gasPrice, new Map([...prices, [poolToken(buyToken), pb]]));
       const fill = await route(router, order, t, m); if (!fill) return null;
       const exact = await this.pools.verify(fill.plan, c.auctionStartBlock); if (!exact) return null;
       const swaps = fill.plan.legs.reduce((a, l) => a + l.path.length, 0), gasWei = gasPrice.mul(BASE_GAS + GAS_PER_SWAP * swaps);
@@ -223,12 +223,15 @@ export class CompetitionReplay {
   }
 }
 
+/** CoW marks native ETH with a placeholder address. Pools hold WETH, which unwraps 1:1. */
+const poolToken = (t: string) => (t.toLowerCase() === '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' ? HUBS[0] : t.toLowerCase());
+
 /** Same size as the rival bid, so partially filled orders compare like for like. */
 async function route(router: LocalSearchRouter, order: ApiOrder, t: ApiTrade, m: MarketsByToken): Promise<{ plan: RoutedPlan } | null> {
-  if (order.kind === 'sell') { const plan = await router.route(t.sellToken, t.buyToken, BigNumber.from(t.sellAmount), m); return plan ? { plan } : null; }
+  if (order.kind === 'sell') { const plan = await router.route(poolToken(t.sellToken), poolToken(t.buyToken), BigNumber.from(t.sellAmount), m); return plan ? { plan } : null; }
   const want = BigNumber.from(t.buyAmount), max = want.mul(order.sellAmount).div(order.buyAmount);
   const parsed = {
-    uid: order.uid, sellToken: t.sellToken.toLowerCase(), buyToken: t.buyToken.toLowerCase(), sellAmount: max, buyAmount: want, kind: 'buy', limitPrice: want.mul(E18).div(max),
+    uid: order.uid, sellToken: poolToken(t.sellToken), buyToken: poolToken(t.buyToken), sellAmount: max, buyAmount: want, kind: 'buy', limitPrice: want.mul(E18).div(max),
     partiallyFillable: order.partiallyFillable, validTo: 0, owner: '', feeAmount: BigNumber.from(0), minBuyAmountAfterFee: want, maxSellAmountAfterFee: max,
   } as ParsedOrder;
   const r = await router.findOptimalRoute(parsed, m); if (!r) return null;
