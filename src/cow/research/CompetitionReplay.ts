@@ -20,8 +20,12 @@ export interface ReplayAttempt { score: string; rank: number; gapBps: number; sw
 export interface ReplayRow {
   time: string; auctionId: number; block: number; order: string; kind: string; sellToken: string; buyToken: string;
   valueEth: number; bids: number; best: string; second: string | null;
-  /** Our formula applied to the best rival bid equals its published score. */
-  formulaMatches: boolean;
+  /**
+   * Published score of the best bid minus its surplus from the amounts shown, in bps of the trade.
+   * Bids list amounts after CoW's protocol fee and scores include it, so this is that fee. Our own
+   * score is before the fee, so the two compare directly. A negative value means the formula is wrong.
+   */
+  feeBps: number | null;
   v2: ReplayAttempt | null; v2v3: ReplayAttempt | null; note?: string;
 }
 
@@ -101,13 +105,14 @@ export class CompetitionReplay {
       const pb = prices.get(buyToken), ps = prices.get(sellToken);
       const row: ReplayRow = {
         time: new Date().toISOString(), auctionId: c.auctionId, block: c.auctionStartBlock, order: uid, kind: order.kind, sellToken, buyToken,
-        valueEth: 0, bids: bids.length, best: top.score, second: bids[1]?.score || null, formulaMatches: false, v2: null, v2v3: null,
+        valueEth: 0, bids: bids.length, best: top.score, second: bids[1]?.score || null, feeBps: null, v2: null, v2v3: null,
       };
       rows.push(row);
       if (!pb || !ps) { row.note = 'no reference price'; continue; }
       const value = BigNumber.from(t.sellAmount).mul(ps).div(E18); row.valueEth = num(value) / 1e18;
-      const diff = tradeScore(order, BigNumber.from(t.sellAmount), BigNumber.from(t.buyAmount), pb).sub(top.score).abs();
-      row.formulaMatches = diff.lte(BigNumber.from(top.score).div(1e6).add(10));
+      const shown = tradeScore(order, BigNumber.from(t.sellAmount), BigNumber.from(t.buyAmount), pb);
+      if (!value.isZero()) row.feeBps = num(BigNumber.from(top.score).sub(shown)) / num(value) * 1e4;
+      if (sellToken === buyToken) { row.note = 'same token on both sides'; continue; }
 
       const pools = await this.pools.read(sellToken, buyToken, c.auctionStartBlock);
       const attempt = async (m: MarketsByToken): Promise<ReplayAttempt | null> => {
@@ -144,7 +149,7 @@ export class CompetitionReplay {
       };
     };
     return {
-      auctionsThisRun: this.auctions, orders: this.rows.length, formulaMatches: this.rows.filter(r => r.formulaMatches).length,
+      auctionsThisRun: this.auctions, orders: this.rows.length, scoreCheckFailed: this.rows.filter(r => typeof r.feeBps === 'number' && r.feeBps < -0.001).length,
       v2: part('v2'), v2v3: part('v2v3'), rateLimited: this.rateLimited, pausedForSeconds: Math.max(0, Math.round((this.resumeAt - Date.now()) / 1000)), errors: this.errors, lastError: this.lastError, stopped: this.stopped, recent: this.rows.slice(-20),
     };
   }

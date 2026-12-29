@@ -18,6 +18,15 @@ describe('Competition replay', () => {
     for (const s of real.solutions) expect(tradeScore(order, bn(s.orders[0].sellAmount), bn(s.orders[0].buyAmount), bn(real.prices[trade.buyToken.toLowerCase()])).toString()).to.equal(s.score);
   });
 
+  it('explains a published score as surplus plus the protocol fee', () => {
+    // Arbitrum auction 10502367, two of the 16 bids. The volume fee was 2 bps.
+    const o = { sellAmount: '400000000000000000', buyAmount: '613635584', kind: 'sell' } as ApiOrder, price = bn('649850071162811018496704512');
+    for (const [buy, published] of [['616693855', 2067585081314019], ['614800632', 837027686859977]] as const) {
+      const shown = Number(tradeScore(o, bn(o.sellAmount), bn(buy), price).toString());
+      expect((published - shown) / 4e17 * 1e4).to.be.closeTo(2, 0.05);
+    }
+  });
+
   const run = async (outPerIn: string) => {
     const a = trade.sellToken.toLowerCase(), b = trade.buyToken.toLowerCase();
     const m: any = { marketAddress: '0x1', tokens: [a, b], protocol: 'test', getTokensOut: async (_i: string, _o: string, x: BigNumber) => x.mul(outPerIn).div('170394611000') };
@@ -30,7 +39,7 @@ describe('Competition replay', () => {
   };
   it('ranks us first with a better price and last with a worse one', async () => {
     const win = await run('170440000000000000000000'); expect(win.lines.length).to.equal(1);
-    expect(win.s.recent[0].v2v3!.rank).to.equal(1); expect(win.s.recent[0].v2v3!.gapBps).to.be.lessThan(0); expect(win.s.recent[0].formulaMatches).to.equal(true);
+    expect(win.s.recent[0].v2v3!.rank).to.equal(1); expect(win.s.recent[0].v2v3!.gapBps).to.be.lessThan(0); expect(win.s.recent[0].feeBps).to.equal(0); expect(win.s.scoreCheckFailed).to.equal(0);
     expect(win.s.recent[0].v2).to.equal(null);
     const lose = await run('170400000000000000000000'); expect(lose.s.recent[0].v2v3!.rank).to.equal(17); expect(lose.s.v2v3.validBids).to.equal(0);
   });
