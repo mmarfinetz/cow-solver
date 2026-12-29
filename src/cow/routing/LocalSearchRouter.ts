@@ -3,6 +3,7 @@ import { EthMarket } from '../../EthMarket';
 import { MarketsByToken } from '../../types';
 import { ParsedOrder } from '../OrderSettlementEngine';
 import { GASplitRoute } from './GeneticCoWRouter';
+import { expireAfter, within } from '../utils/within';
 import logger from '../../utils/logger';
 
 const ZERO = BigNumber.from(0);
@@ -18,7 +19,12 @@ export interface LocalSearchConfig {
   maxLegs: number;
   maxCandidates: number;
   gasPerSwap: number;
+  /** Called about every 5 ms of searching, so background work can let other tasks run. It may throw to abandon the search. */
+  yieldNow?: () => Promise<void>;
 }
+
+const YIELD_EVERY_MS = 5;
+const INVALID = BigNumber.from(2).pow(255).mul(-1); // worse than any real net output
 
 const DEFAULTS: LocalSearchConfig = { timeBudgetMs: 200, totalBudgetMs: 800, maxLegs: 5, maxCandidates: 16, gasPerSwap: 150000 };
 
@@ -34,6 +40,7 @@ export class LocalSearchRouter {
   private config: LocalSearchConfig;
   private gasPrice = ZERO;
   private prices: Map<string, BigNumber> = new Map();
+  private lastYield = Date.now();
 
   constructor(config?: Partial<LocalSearchConfig>) { this.config = { ...DEFAULTS, ...config }; }
 
@@ -52,7 +59,11 @@ export class LocalSearchRouter {
   async route(sell: string, buy: string, amount: BigNumber, markets: MarketsByToken, exclude: Set<string> = new Set(), budgetMs = this.config.timeBudgetMs): Promise<RoutedPlan | null> {
     sell = sell.toLowerCase(); buy = buy.toLowerCase();
     if (amount.lte(0) || sell === buy) return null;
-    const deadline = Date.now() + budgetMs;
+    const deadline = Date.now() + budgetMs, expiry = expireAfter(budgetMs);
+    try { return await this.search(sell, buy, amount, markets, exclude, deadline, expiry.promise); } finally { expiry.cancel(); }
+  }
+
+  private async search(sell: string, buy: string, amount: BigNumber, markets: MarketsByToken, exclude: Set<string>, deadline: number, expired: Promise<null>): Promise<RoutedPlan | null> {
     const cache = new Map<string, BigNumber>();
     let evaluations = 0;
 
@@ -60,9 +71,13 @@ export class LocalSearchRouter {
       if (x.lte(0)) return ZERO;
       const key = `${m.marketAddress}:${i}:${o}:${x.toHexString()}`;
       const hit = cache.get(key); if (hit) return hit;
+      if (this.config.yieldNow && Date.now() - this.lastYield >= YIELD_EVERY_MS) { this.lastYield = Date.now(); await this.config.yieldNow(); this.lastYield = Date.now(); }
+      // Some pools quote over RPC. Past the deadline only quotes already known can be used.
+      if (Date.now() >= deadline) return ZERO;
       evaluations++;
-      let y = ZERO;
-      try { y = await m.getTokensOut(canonical(m, i), canonical(m, o), x); } catch { /* unusable pool */ }
+      let y: BigNumber | null = ZERO;
+      try { y = await Promise.race([m.getTokensOut(canonical(m, i), canonical(m, o), x), expired]); } catch { /* unusable pool */ }
+      if (!y) return ZERO;
       cache.set(key, y);
       return y;
     };
@@ -79,7 +94,7 @@ export class LocalSearchRouter {
       let out = ZERO, swaps = 0;
       for (let i = 0; i < alloc.length; i++) if (alloc[i].gt(0)) {
         const y = await quote(cands[i], alloc[i]);
-        if (y.lte(0)) return ZERO.sub(1);
+        if (y.lte(0)) return INVALID;
         out = out.add(y); swaps += cands[i].path.length;
       }
       return out.sub(this.gasInToken(buy, swaps));
@@ -130,8 +145,8 @@ export class LocalSearchRouter {
 
     const legs: RouteLeg[] = [];
     for (let i = 0; i < cands.length; i++) if (best[i].gt(0)) legs.push({ ...cands[i], input: best[i], output: await quote(cands[i], best[i]) });
+    if (legs.length === 0 || legs.some(l => l.output.lte(0))) return null;
     const output = legs.reduce((a, l) => a.add(l.output), ZERO);
-    if (output.lte(0)) return null;
     return { legs, input: amount, output, gas: legs.reduce((a, l) => a + l.path.length, 0) * this.config.gasPerSwap, evaluations };
   }
 
@@ -142,11 +157,9 @@ export class LocalSearchRouter {
     const has = (m: EthMarket, t: string) => m.tokens.some(x => x.toLowerCase() === t);
     const others = (m: EthMarket, t: string) => m.tokens.map(x => x.toLowerCase()).filter(x => x !== t);
     const top = async (i: string, o: string, x: BigNumber, n: number) => {
-      const seen = new Set<string>(), q: { m: EthMarket; y: BigNumber }[] = [];
-      for (const m of at(i)) {
-        const a = m.marketAddress.toLowerCase(); if (!has(m, o) || seen.has(a)) continue; seen.add(a);
-        const y = await quoteHop(m, i, o, x); if (y.gt(0)) q.push({ m, y });
-      }
+      const seen = new Set<string>();
+      const pools = at(i).filter(m => { const a = m.marketAddress.toLowerCase(); if (!has(m, o) || seen.has(a)) return false; seen.add(a); return true; });
+      const q = (await Promise.all(pools.map(async m => ({ m, y: await quoteHop(m, i, o, x) })))).filter(e => e.y.gt(0));
       return q.sort((a, b) => (b.y.gt(a.y) ? 1 : b.y.lt(a.y) ? -1 : 0)).slice(0, n);
     };
     const found: { c: RouteCandidate; full: BigNumber }[] = [];
@@ -184,12 +197,13 @@ export class LocalSearchRouter {
   /** Buy orders need an exact output: find a plan at the limit, then shrink its input until it just delivers buyAmount. */
   private async routeBuyOrder(order: ParsedOrder, markets: MarketsByToken, budgetMs: number): Promise<GASplitRoute | null> {
     const max = order.sellAmount.sub(order.feeAmount);
+    const deadline = Date.now() + budgetMs;
     let input = max, best: RoutedPlan | null = null;
     for (let pass = 0; pass < 3; pass++) {
       const plan = await this.route(order.sellToken, order.buyToken, input, markets, undefined, Math.floor(budgetMs / 3));
       if (!plan || plan.output.lt(order.buyAmount)) break;
       let lo = ZERO, hi = input, at = plan;
-      for (let k = 0; k < 60 && hi.sub(lo).gt(hi.div(1e12).add(1)); k++) {
+      for (let k = 0; k < 60 && Date.now() < deadline && hi.sub(lo).gt(hi.div(1e12).add(1)); k++) {
         const mid = lo.add(hi).div(2), scaled = await scalePlan(plan, mid);
         if (scaled && scaled.output.gte(order.buyAmount)) { hi = mid; at = scaled; } else lo = mid;
       }
@@ -206,7 +220,7 @@ export class LocalSearchRouter {
     for (let i = 0; i < queue.length; i++) {
       const left = this.config.totalBudgetMs - (Date.now() - start); if (left < 10) break;
       try {
-        const r = await this.findOptimalRoute(queue[i], markets, Math.min(this.config.timeBudgetMs, Math.max(20, left / Math.min(8, queue.length - i))));
+        const r = await within(left, this.findOptimalRoute(queue[i], markets, Math.min(this.config.timeBudgetMs, left, Math.max(20, left / Math.min(8, queue.length - i)))));
         if (r) out.push(r);
       } catch (e) { logger.debug(`[Local search] ${queue[i].uid.substring(0, 10)} failed: ${e instanceof Error ? e.message : String(e)}`); }
     }
@@ -236,9 +250,10 @@ export async function scalePlan(plan: RoutedPlan, input: BigNumber): Promise<Rou
 function toSplitRoute(order: ParsedOrder, plan: RoutedPlan, output: BigNumber, surplus: BigNumber): GASplitRoute {
   return {
     order, totalInput: plan.input, totalOutput: output, totalGas: BigNumber.from(plan.gas), surplus,
-    // prices[buy] when prices[sell] = 1e18. Rounded up so the settlement never owes more than the pools deliver.
+    // Informational: prices[buy] when prices[sell] = 1e18. Solutions use the exact amounts as prices, because
+    // this rounds badly when the buy token has far more atoms per unit of value than the sell token.
     clearingPrice: plan.input.mul(ONE_ETHER).add(output).sub(1).div(output),
-    routes: plan.legs.map(l => ({ market: l.path[0], path: l.path, inputAmount: l.input, outputAmount: l.output, allocation: l.input.mul(1e6).div(plan.input).toNumber() / 1e6 })),
+    routes: plan.legs.map(l => ({ market: l.path[0], path: l.path, tokens: l.tokens, inputAmount: l.input, outputAmount: l.output, allocation: l.input.mul(1e6).div(plan.input).toNumber() / 1e6 })),
     gaGenerations: 0, gaEvaluations: plan.evaluations,
   };
 }

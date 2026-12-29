@@ -3,6 +3,7 @@ import { BigNumber, ethers } from 'ethers';
 import { LocalSearchRouter } from '../../src/cow/routing/LocalSearchRouter';
 import { BatchMatcher, BatchMatch } from '../../src/cow/BatchMatcher';
 import { CoWAdapter } from '../../src/cow/CoWAdapter';
+import { buildAuctionPoolMatcherIndex, findMatchingAuctionLiquidity } from '../../src/cow/utils/AuctionLiquidityMatcher';
 import { ParsedOrder } from '../../src/cow/OrderSettlementEngine';
 
 const A = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', B = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', C = '0x6b175474e89094c44da98b954eedeac495271d0f';
@@ -29,6 +30,7 @@ async function checkMatch(m: BatchMatch) {
   for (const o of m.orders) {
     const pb = m.prices.get(o.buyToken)!, buy = o.sellAmount.mul(m.prices.get(o.sellToken)!).add(pb).sub(1).div(pb);
     expect(buy.gte(o.buyAmount), 'limit price').to.equal(true);
+    for (const x of [o.sellAmount.mul(m.prices.get(o.sellToken)!), o.buyAmount.mul(pb), buy.mul(pb)]) expect(x.lt(bn(2).pow(256)), 'fits uint256').to.equal(true);
     add(o.sellToken, o.sellAmount); add(o.buyToken, buy.mul(-1));
   }
   const pools = new Set<string>();
@@ -65,6 +67,23 @@ describe('LocalSearchRouter', () => {
     const fake = { ...pool(9, A, E18, B, E6), placeholderQuotes: true, getTokensOut: async (_i: string, _o: string, x: BigNumber) => x };
     expect(await new LocalSearchRouter().route(A, B, E18, index([fake]))).to.equal(null);
   });
+  it('keeps to its time budget when pools quote slowly', async () => {
+    const slow = Array.from({ length: 20 }, (_, i) => { const p = pool(20 + i, A, E18.mul(1000), B, E6.mul(3_000_000 + i)); return { ...p, getTokensOut: async (a: string, b: string, x: BigNumber) => { await new Promise(r => setTimeout(r, 50)); return p.getTokensOut(a, b, x); } }; });
+    let t = Date.now(); const plan = await new LocalSearchRouter().route(A, B, E18, index(slow), undefined, 120);
+    expect(Date.now() - t).to.be.lessThan(250); expect(plan!.output.gt(0)).to.equal(true); // quotes run side by side, so one round fits
+    const hung = { ...pool(50, A, E18, B, E6), getTokensOut: () => new Promise<BigNumber>(() => { /* never answers */ }) };
+    t = Date.now(); const r = new LocalSearchRouter({ totalBudgetMs: 150 });
+    expect(await r.findOptimalRoutes([order(A, B, E18, E6)], index([hung]))).to.deep.equal([]); expect(Date.now() - t).to.be.lessThan(300);
+  });
+  it('uses a fast pool even if another never answers', async () => {
+    const hung = { ...pool(50, A, E18, B, E6), getTokensOut: () => new Promise<BigNumber>(() => { /* never answers */ }) };
+    const plan = await new LocalSearchRouter().route(A, B, E18, index([hung, pool(1, A, E18.mul(1000), B, E6.mul(3_000_000))]), undefined, 60);
+    expect(plan!.legs.length).to.equal(1);
+  });
+  it('says which tokens each leg trades', async () => {
+    const r = (await new LocalSearchRouter().findOptimalRoute(order(A, B, E18, E6), markets()))!;
+    for (const l of r.routes) { expect(l.tokens.length).to.equal(l.path.length + 1); expect([l.tokens[0], l.tokens[l.tokens.length - 1]]).to.deep.equal([A, B]); }
+  });
 });
 
 describe('BatchMatcher', () => {
@@ -75,6 +94,23 @@ describe('BatchMatcher', () => {
     expect(m.orders.length).to.equal(2); expect(m.residual.length).to.equal(1); await checkMatch(m);
     const solo = (await new LocalSearchRouter({ timeBudgetMs: 1000 }).route(A, B, os[0].sellAmount, markets()))!.output;
     expect(m.executedBuy.get(os[0].uid)!.gt(solo)).to.equal(true);
+  });
+  it('keeps amount times price inside uint256 between two 18-decimal tokens', async () => {
+    const os = [order(A, C, E18.mul(50), E18.mul(140000)), order(C, A, E18.mul(60000), E18.mul(19))];
+    const [m] = await matcher().findMatches(os, markets(), REF);
+    expect(m.orders.length).to.equal(2); await checkMatch(m);
+  });
+  it('considers every direct pair, most valuable first, before longer rings', () => {
+    const T = Array.from({ length: 12 }, (_, i) => ethers.utils.hexZeroPad(ethers.utils.hexlify(i + 1), 20)), edges = new Map(T.map(t => [t, new Map()]));
+    T.forEach((a, i) => T.forEach((b, j) => { if (i !== j) edges.get(a)!.set(b, [order(a, b, bn(1 + i * j), bn(1))]); }));
+    const cycles: string[][] = (matcher() as any).cycles(edges, (o: ParsedOrder) => Number(o.sellAmount));
+    expect(cycles.slice(0, 66).every(c => c.length === 2)).to.equal(true); expect(new Set(cycles.slice(0, 66).map(c => c.join())).size).to.equal(66);
+    expect(cycles[0]).to.deep.equal([T[10], T[11]]); expect(cycles[66].length).to.equal(3); expect(cycles[cycles.length - 1].length).to.equal(4);
+  });
+  it('stops at its time budget when a pool never answers', async () => {
+    const hung = { ...pool(50, A, E18, B, E6), getTokensOut: () => new Promise<BigNumber>(() => { /* never answers */ }) }, t = Date.now();
+    expect(await matcher().findMatches([order(A, B, E18.mul(50), E6), order(B, A, E6.mul(60000), E18)], index([hung]), REF, 150)).to.deep.equal([]);
+    expect(Date.now() - t).to.be.lessThan(300);
   });
   it('settles a three-token ring', async () => {
     const os = [order(A, B, E18.mul(20), E6.mul(57000)), order(B, C, E6.mul(45000), E18.mul(44000)), order(C, A, E18.mul(51000), E18.mul(16))];
@@ -123,5 +159,63 @@ describe('CoWAdapter with local search and matching (offline)', () => {
     for (const i of s.interactions as any[]) { const a = i.inputToken.toLowerCase(), b = i.outputToken.toLowerCase(); bal[a] = bal[a].sub(i.inputAmount); bal[b] = bal[b].add(i.outputAmount); }
     expect(bal[A].gte(0) && bal[B].gte(0)).to.equal(true);
     expect(solutions.length).to.be.greaterThan(1); // each order routed alone is still offered
+  });
+
+  const raw = (o: ParsedOrder) => ({ uid: o.uid, sellToken: o.sellToken, buyToken: o.buyToken, sellAmount: o.sellAmount.toString(), buyAmount: o.buyAmount.toString(), kind: o.kind, partiallyFillable: false, validTo: 9e9, appData: '0x', feeAmount: '0', owner: ethers.constants.AddressZero, sellTokenBalance: 'erc20', buyTokenBalance: 'erc20' });
+  const cp = (id: number, ra: BigNumber, rb: BigNumber) => ({ kind: 'ConstantProduct', address: ethers.utils.hexZeroPad(ethers.utils.hexlify(id), 20), tokens: [A, B], reserves: [ra.toString(), rb.toString()], router: ethers.constants.AddressZero, gasEstimate: '110000', fee: '0.003' });
+  const auction = (id: string, os: ParsedOrder[], liquidity: any[]): any => ({ id, orders: os.map(raw), liquidity, effectiveGasPrice: '1000000000', deadline: new Date(Date.now() + 20000).toISOString(), surplus_capturing_jit_order_owners: [], tokens: { [A]: { decimals: 18, referencePrice: REF.get(A)!.toString() }, [B]: { decimals: 6, referencePrice: REF.get(B)!.toString() } } });
+  const offline = () => new CoWAdapter(new ethers.providers.JsonRpcProvider('http://127.0.0.1:1', 1)) as any;
+
+  it('uses each auction\'s own reserves and pool ids, never an earlier auction\'s', async function () {
+    this.timeout(30000);
+    const adapter = offline(), outs: BigNumber[] = [], ids: any[][] = [];
+    for (const [id, reserve, before] of [['1', 3_000_000, 0], ['2', 2_000_000, 3]] as const) {
+      const other = Array.from({ length: before }, (_, i) => ({ ...cp(2000 + i, E18, E18), tokens: [A, C] }));
+      const { solutions } = await adapter.solve(auction(id, [order(A, B, E18, E6)], [...other, cp(1001, E18.mul(1000), E6.mul(reserve))]), 3000);
+      expect(solutions.length).to.be.greaterThan(0);
+      const i = solutions[0].interactions[0]; outs.push(bn(i.outputAmount)); ids.push(solutions[0].interactions.map((x: any) => Number(x.id)));
+    }
+    expect(outs[0].gt(E6.mul(2900))).to.equal(true); expect(outs[1].lt(E6.mul(2000))).to.equal(true);
+    expect(ids).to.deep.equal([[0], [3]]);
+    expect(Object.values(adapter.cachedMarketsByToken).flat().filter((m: any) => m.auctionLiquidityIndex !== undefined)).to.deep.equal([]);
+  });
+
+  const route = (o: ParsedOrder, legs: { path: any[]; tokens: string[] }[], input: BigNumber, output: BigNumber): any => ({
+    order: o, totalInput: input, totalOutput: output, totalGas: bn(0), surplus: output.sub(o.buyAmount), clearingPrice: bn(1), gaGenerations: 0, gaEvaluations: 0,
+    routes: legs.map(l => ({ market: l.path[0], ...l, inputAmount: input.div(legs.length), outputAmount: output.div(legs.length), allocation: 1 / legs.length })),
+  });
+  const build = (r: any, liquidityIndex?: any) => offline().buildSplitRouteSolution(r, 1, bn(0), REF, liquidityIndex);
+
+  it('pays exactly what the pools deliver, whatever the decimals', async () => {
+    // 1 atom of the sell token buys 1e17 atoms: a price scaled to 1e18 has one digit left.
+    const input = E6.mul(100), output = bn('9970000000000000000000000'), o = order(B, C, input, output.mul(9999).div(10000));
+    const s = await build(route(o, [{ path: [pool(1, B, E6, C, E18)], tokens: [B, C] }], input, output));
+    const ps = bn(s.prices[B]), pb = bn(s.prices[C]);
+    expect(input.mul(ps).add(pb).sub(1).div(pb).toString()).to.equal(output.toString());
+  });
+  it('trades the right pair of a three-token pool, and drops a split it cannot execute in full', async () => {
+    const three = { ...pool(5, A, E18.mul(1000), B, E6.mul(3_000_000)), tokens: [C, A, B] }, o = order(A, B, E18, E6);
+    const s = await build(route(o, [{ path: [three], tokens: [A, B] }], E18, E6.mul(2900)));
+    expect(s.interactions.length).to.equal(1); expect(s.interactions[0].outputToken).to.equal(B);
+    const broken = { ...pool(6, A, E18, B, E6), auctionLiquidityIndex: undefined };
+    expect((await build(route(o, [{ path: [three], tokens: [A, B] }, { path: [broken], tokens: [A, B] }], E18, E6.mul(2900)))).interactions).to.deep.equal([]);
+  });
+  it('never maps another pool for the same tokens onto an auction pool, or uses one twice', async () => {
+    const mine = pool(7, A, E18.mul(1000), B, E6.mul(3_000_000)), liquidityIndex = buildAuctionPoolMatcherIndex([{ kind: 'ConstantProduct', address: mine.marketAddress, tokens: [A, B], auctionLiquidityIndex: 7 } as any]);
+    const copy = { ...mine, auctionLiquidityIndex: undefined }, other = { ...pool(8, A, E18, B, E6), auctionLiquidityIndex: undefined };
+    expect(findMatchingAuctionLiquidity(copy, liquidityIndex)).to.equal(7); expect(findMatchingAuctionLiquidity(other, liquidityIndex)).to.equal(undefined);
+    const o = order(A, B, E18, E6), leg = (p: any) => ({ path: [p], tokens: [A, B] });
+    expect((await build(route(o, [leg(mine), leg(copy)], E18, E6.mul(2900)), liquidityIndex)).interactions).to.deep.equal([]);
+  });
+  it('stays inside the compute budget when nothing can be routed', async function () {
+    this.timeout(30000);
+    const T = Array.from({ length: 12 }, (_, i) => ethers.utils.hexZeroPad(ethers.utils.hexlify(5000 + i), 20));
+    const os = T.map((t, i) => order(t, T[(i + 5) % 12], E18.mul(50), E18.mul(1000)));
+    const pools = T.flatMap((t, i) => T.slice(i + 1).map((u, j) => ({ ...cp(6000 + i * 20 + j, E18.mul(100), E18.mul(100)), tokens: [t, u] })));
+    const adapter = offline(); await adapter.solve(auction('0', os.slice(0, 1), pools), 3500); // first call also initialises
+    let genetic = -1; const find = adapter.geneticRouter.findOptimalRoutes.bind(adapter.geneticRouter);
+    adapter.geneticRouter.findOptimalRoutes = (o: any, m: any, ms: number) => { genetic = ms; return find(o, m, ms); };
+    const t = Date.now(); await adapter.solve({ ...auction('1', os, pools), tokens: {} }, 1000);
+    expect(genetic).to.be.lessThan(667); expect(Date.now() - t).to.be.lessThan(1000);
   });
 });

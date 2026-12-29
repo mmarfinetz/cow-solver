@@ -50,6 +50,48 @@ describe('Competition replay', () => {
     expect(calls).to.equal(1); expect(r.summary().pausedForSeconds).to.be.greaterThan(290); expect(r.summary().errors).to.equal(0);
   });
 
+  const two = (() => { const s = real.solutions[0], t2 = { ...trade, id: '0x' + 'ab'.repeat(56) }; return { ...comp, solutions: [...real.solutions, { ...s, orders: [t2] }] }; })();
+  const market = (a: string, b: string, quote: (x: BigNumber) => BigNumber = x => x.mul('170440000000000000000000').div('170394611000'), n = 1): any => {
+    const ms = Array.from({ length: n }, (_, i) => ({ marketAddress: `0x${i + 1}`, tokens: [a, b], protocol: 'test', getTokensOut: async (_i: string, _o: string, x: BigNumber) => quote(x) })); return { [a]: ms, [b]: ms };
+  };
+  const reader = (m = market(trade.sellToken.toLowerCase(), trade.buyToken.toLowerCase())): any => ({ read: async () => ({ v2: {}, all: m, v2Count: 0, v3Count: 1 }), verify: async (p: any) => p.output, gasPrice: async () => bn(0) });
+  const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rp-'));
+
+  it('keeps the other orders when one lookup fails, and says why', async () => {
+    const dir = tmp(), r = new CompetitionReplay(reader(), 'x', dir, async u => { if (u.includes('latest')) return two; if (u.endsWith(trade.id)) throw new TypeError('boom'); return order; });
+    await r.tick(); fs.rmSync(dir, { recursive: true });
+    const rows = r.summary().recent; expect(rows.length).to.equal(2);
+    expect(rows[0].note).to.equal('failed: TypeError'); expect(rows[1].v2v3).to.not.equal(null);
+  });
+  it('keeps finished orders when rate limited partway, and tries an auction again if nothing was saved', async () => {
+    let dir = tmp(), r = new CompetitionReplay(reader(), 'x', dir, async u => { if (u.includes('latest')) return two; if (u.endsWith(trade.id)) return order; throw new RateLimited(300000); });
+    await r.tick(); fs.rmSync(dir, { recursive: true });
+    expect(r.summary().orders).to.equal(1); expect(r.summary().rateLimited).to.equal(1); expect(r.summary().pausedForSeconds).to.be.greaterThan(290);
+    dir = tmp(); let fail = true; const pools = reader(); pools.gasPrice = async () => { if (fail) throw new Error('down'); return bn(0); };
+    r = new CompetitionReplay(pools, 'x', dir, async u => (u.includes('latest') ? comp : order));
+    await r.tick(); expect(r.summary().orders).to.equal(0); fail = false; await r.tick(); fs.rmSync(dir, { recursive: true });
+    expect(r.summary().orders).to.equal(1);
+  });
+  it('never publishes or stores the RPC address', async () => {
+    const url = 'http://127.0.0.1:1/v2/SECRETKEY', dir = tmp(), pools = reader();
+    pools.read = async () => { throw Object.assign(new Error(`timeout (requestBody="{}", url="${url}", code=TIMEOUT)`), { code: 'TIMEOUT' }); };
+    const r = new CompetitionReplay(pools, 'x', dir, async u => (u.includes('latest') ? comp : order)); await r.tick();
+    expect(r.summary().lastError).to.equal('request failed: TIMEOUT');
+    const stored = fs.readdirSync(dir).map(f => fs.readFileSync(path.join(dir, f), 'utf8')).join(''); fs.rmSync(dir, { recursive: true });
+    expect(stored).to.include('TIMEOUT'); expect(stored + JSON.stringify(r.summary())).to.not.match(/SECRETKEY|127\.0\.0\.1/);
+  });
+  it('lets a live auction interrupt a search, then finishes it', async function () {
+    this.timeout(20000);
+    const spin = (x: BigNumber) => { const end = Date.now() + 1; while (Date.now() < end) { /* a costly quote */ } return x.mul('170440000000000000000000').div('170394611000'); };
+    const dir = tmp(); let live = false, quotes = 0, during = 0, stall = 0, last = Date.now();
+    const m = market(trade.sellToken.toLowerCase(), trade.buyToken.toLowerCase(), x => { quotes++; if (live) during++; return spin(x); }, 10);
+    const beat = setInterval(() => { stall = Math.max(stall, Date.now() - last); last = Date.now(); }, 1);
+    const r = new CompetitionReplay(reader(m), 'x', dir, async u => (u.includes('latest') ? comp : order), () => live), run = r.tick();
+    while (quotes < 20) await new Promise(res => setImmediate(res));
+    live = true; await new Promise(res => setTimeout(res, 200)); live = false; await run; clearInterval(beat); fs.rmSync(dir, { recursive: true });
+    expect(stall).to.be.lessThan(60); expect(during).to.be.lessThan(15); expect(r.summary().recent[0].v2v3).to.not.equal(null);
+  });
+
   it('decodes pool state, applies live Camelot fees and skips stable pools', async () => {
     const abi = new ethers.utils.Interface(['function aggregate3((address target, bool allowFailure, bytes callData)[] calls) returns ((bool success, bytes returnData)[])']);
     const W = '0x82af49447d8a07e3bd95bd0d56f35241523fbab1', U = '0xaf88d065e77c8cc2239327c5edb3a432268e5831', pad = (x: any) => ethers.utils.hexZeroPad(ethers.utils.hexlify(x), 32).slice(2);

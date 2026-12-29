@@ -386,6 +386,8 @@ export class CoWAdapter {
    */
   private async parseAuction(auction: CoWAuction, discoveryTimeoutMs = 4000): Promise<{
     marketsByToken: MarketsByToken;
+    /** Only this auction's own pools, with its reserves and ids. Never kept between auctions. */
+    auctionMarkets: MarketsByToken;
     orders: Map<string, CoWOrder>;
     auctionLiquidityIndex: AuctionPoolMatcherIndex;
   }> {
@@ -577,6 +579,7 @@ export class CoWAdapter {
       hasLiquiditySources: 'liquiditySources' in auctionAny || 'liquidity_sources' in auctionAny,
     });
 
+    const loading: MarketsByToken = {};
     if (liquidityPools && liquidityPools.length > 0) {
       // 🔍 DEBUG: Log all pool kinds CoW Protocol sends
       const poolKindCounts: Record<string, number> = {};
@@ -598,7 +601,7 @@ export class CoWAdapter {
       });
 
       const poolPromises = liquidityPools.map((pool: any, index: number) =>
-        this.addPoolToMarkets(pool, this.cachedMarketsByToken)
+        this.addPoolToMarkets(pool, loading)
           .catch((err) => {
             logger.warn(`Failed to add pool ${index}`, {
               kind: pool.kind,
@@ -610,9 +613,6 @@ export class CoWAdapter {
 
       // Add timeout protection - don't let pool loading block the solver
       // Budget: 500ms for pool loading, 1200ms for GA, 500ms buffer = ~2.2s (under 4s deadline)
-      const marketsBefore = Object.values(this.cachedMarketsByToken).flat().length;
-      const tokensBefore = Object.keys(this.cachedMarketsByToken).length;
-
       try {
         await Promise.race([
           Promise.all(poolPromises),
@@ -626,14 +626,10 @@ export class CoWAdapter {
       }
 
       // Log summary of CoW liquidity loading
-      const marketsAfter = Object.values(this.cachedMarketsByToken).flat().length;
-      const tokensAfter = Object.keys(this.cachedMarketsByToken).length;
       logger.info('📊 CoW Liquidity Loading Summary:', {
         poolsProvided: liquidityPools.length,
-        marketsAdded: marketsAfter - marketsBefore,
-        tokensAdded: tokensAfter - tokensBefore,
-        totalMarkets: marketsAfter,
-        totalTokens: tokensAfter
+        poolsLoaded: new Set(Object.values(loading).flat()).size,
+        tokens: Object.keys(loading).length
       });
     } else {
       // 🚀 PARALLEL ON-CHAIN QUOTES: With Alchemy's capacity, fetch quotes for top orders
@@ -685,6 +681,11 @@ export class CoWAdapter {
       }
     }
 
+    // Copied, so a pool that finishes loading late cannot change the markets mid-solve.
+    const auctionMarkets: MarketsByToken = {};
+    for (const [token, list] of Object.entries(loading)) auctionMarkets[token] = [...list];
+    const allMarkets = this.withAuctionPools(this.cachedMarketsByToken, auctionMarkets);
+
     // Build final relevant markets
     const relevantMarkets: MarketsByToken = {};
     const tokensWithLiquidity: string[] = [];
@@ -692,7 +693,7 @@ export class CoWAdapter {
 
     uniqueTokensArray.forEach(token => {
       const tokenLower = token.toLowerCase();
-      const markets = this.cachedMarketsByToken[tokenLower];
+      const markets = allMarkets[tokenLower];
       if (markets && markets.length > 0) {
         // Always keep auction-provided pools (they carry an auctionLiquidityIndex and
         // fresh reserves, and are the only pools we can emit valid interactions for).
@@ -730,7 +731,7 @@ export class CoWAdapter {
       if (relevantMarkets[hubToken]) {
         hubTokensAlreadyPresent++;
       } else {
-        const hubMarkets = this.cachedMarketsByToken[hubToken];
+        const hubMarkets = allMarkets[hubToken];
         if (hubMarkets && hubMarkets.length > 0) {
           relevantMarkets[hubToken] = hubMarkets.slice(0, 20); // More markets for hubs
           hubTokensAdded++;
@@ -759,7 +760,17 @@ export class CoWAdapter {
       });
     }
 
-    return { marketsByToken: relevantMarkets, orders, auctionLiquidityIndex };
+    return { marketsByToken: relevantMarkets, auctionMarkets, orders, auctionLiquidityIndex };
+  }
+
+  /** Cached markets plus the auction's pools, which come first and replace cached copies of the same pool. */
+  private withAuctionPools(cached: MarketsByToken, auctionMarkets: MarketsByToken): MarketsByToken {
+    const merged: MarketsByToken = { ...cached };
+    for (const [token, list] of Object.entries(auctionMarkets)) {
+      const own = new Set(list.map(m => m.marketAddress?.toLowerCase()));
+      merged[token] = [...list, ...(cached[token] || []).filter(m => !own.has(m.marketAddress?.toLowerCase()))];
+    }
+    return merged;
   }
 
   /**
@@ -2429,7 +2440,8 @@ export class CoWAdapter {
 
         // Memory safety: limit total tokens to prevent unbounded cache growth
         if (!marketsByToken[tokenKey]) {
-          if (Object.keys(marketsByToken).length >= this.MAX_CACHED_TOKENS) {
+          // Auction pools go into a map that is dropped after the auction, so the limit is not for them.
+          if (pool.auctionLiquidityIndex === undefined && Object.keys(marketsByToken).length >= this.MAX_CACHED_TOKENS) {
             // Cache is full, don't add new tokens
             continue;
           }
@@ -3070,7 +3082,7 @@ export class CoWAdapter {
    *
    * Interaction strategy (hybrid approach):
    * 1. If market has auctionLiquidityIndex -> use kind: 'liquidity' interaction
-   * 2. If market matches auction pool by address/tokens -> use kind: 'liquidity'
+   * 2. If market matches auction pool by address -> use kind: 'liquidity'
    * 3. Otherwise -> generate kind: 'custom' interaction via ProtocolAdapter
    *
    * @param route Array of markets representing the swap path
@@ -3484,12 +3496,14 @@ export class CoWAdapter {
 
     // Set uniform clearing prices
     // Use effective sell token (underlying if aToken was unwrapped)
-    solution.prices[effectiveSellToken] = this.PRECISION.toString();
-    solution.prices[order.buyToken] = splitRoute.clearingPrice.toString();
+    // The traded amounts themselves are the prices, so the settlement contract
+    // computes exactly these amounts whatever the tokens' decimals.
+    solution.prices[effectiveSellToken] = splitRoute.totalOutput.toString();
+    solution.prices[order.buyToken] = splitRoute.totalInput.toString();
 
     // If we unwrapped an aToken, also add price for the original aToken (1:1 ratio)
     if (detection.isAToken) {
-      solution.prices[order.sellToken] = this.PRECISION.toString();
+      solution.prices[order.sellToken] = splitRoute.totalOutput.toString();
     }
 
     // Add trade fulfillment
@@ -3507,19 +3521,19 @@ export class CoWAdapter {
     // Build liquidity interactions for each split route
     // Each split has its own path[] of markets and inputAmount
     // Use effective sell token (underlying) for routing if aToken was unwrapped
-    const routeSellToken = detection.isAToken ? effectiveSellToken : order.sellToken;
+    const usedLiquidity = new Set<number>();
     for (const route of splitRoute.routes) {
-      const tokenPath = this.buildTokenPath(route.path, routeSellToken, order.buyToken);
-
-      if (tokenPath.length === route.path.length + 1) {
-        const interactions = await this.computeRouteInteractions(
-          route.path,
-          tokenPath,
-          route.inputAmount,
-          liquidityIndex
-        );
-        solution.interactions.push(...interactions);
+      const interactions = await this.computeRouteInteractions(route.path, route.tokens, route.inputAmount, liquidityIndex);
+      const ids = interactions.flatMap(i => (i.kind === 'liquidity' ? [Number(i.id)] : []));
+      // The trade above promises the output of every leg, and each quote assumes an
+      // untouched pool. A missing hop or a pool used twice cannot deliver that.
+      if (interactions.length !== route.path.length || new Set(ids).size !== ids.length || ids.some(id => usedLiquidity.has(id))) {
+        logger.debug(`Split route for ${order.uid.substring(0, 10)} cannot be executed in full`);
+        solution.interactions = []; // the caller drops it and tries a fallback
+        return solution;
       }
+      ids.forEach(id => usedLiquidity.add(id));
+      solution.interactions.push(...interactions);
     }
 
     // Calculate score according to CoW Protocol spec
@@ -3920,11 +3934,13 @@ export class CoWAdapter {
       // Use computeBudget passed from server.ts (already derived from auction.deadline)
       // If not provided, fall back to old deadline parsing logic
       // RESTORED: Give GA enough time to find routes
+      let availableMs = 2800;
       let gaBudgetMs = 1200; // RESTORED: 1200ms - need time to find routes!
       let discoveryTimeoutMs = 0; // SKIP: We have 8000+ pools cached, skip discovery!
 
       if (computeBudget !== undefined && computeBudget > 0) {
         // Server has already calculated the compute budget from deadline
+        availableMs = computeBudget;
         // ⚡ FINAL: Target <2.5s total time with LARGE buffer
         const MIN_GA_BUDGET_MS = 300;
         const MAX_GA_BUDGET_MS = 800;  // Cap at 800ms
@@ -3953,6 +3969,7 @@ export class CoWAdapter {
         const oneHourFromNow = now + 3600000;
         if (deadlineMs > now && deadlineMs < oneHourFromNow) {
           const availableTime = deadlineMs - now - 1000; // 1000ms safety buffer
+          availableMs = Math.max(500, Math.min(2800, availableTime));
           // ⚡ FINAL: Give 35% to GA routing, 0% to discovery, 65% buffer
           gaBudgetMs = Math.max(300, Math.min(800, Math.floor(availableTime * 0.35)));
           discoveryTimeoutMs = 0; // SKIP DISCOVERY
@@ -3961,13 +3978,22 @@ export class CoWAdapter {
         }
       }
 
+      // Every search below shares one deadline, which leaves time for external
+      // prices, solution assembly and serialization.
+      const effectiveComputeBudgetMs = Math.min(availableMs, 3500);
+      const FINALIZE_BUFFER_MS = Math.min(600, effectiveComputeBudgetMs / 3);
+      const globalDeadlineMs = effectiveComputeBudgetMs - FINALIZE_BUFFER_MS;
+      const routingTimeLeft = () => Math.max(0, globalDeadlineMs - (Date.now() - startTime));
+      // Leaves some time for direct quotes.
+      const geneticBudgetMs = () => Math.min(1500, routingTimeLeft() * 0.75);
+
       // Set the dynamic time budget on the genetic router
       this.geneticRouter.setTimeBudget(gaBudgetMs);
       this.localRouter.setTimeBudget(gaBudgetMs);
       this.splitRoutingGA.setTimeBudget(gaBudgetMs);
 
       // Step 1: Convert CoW liquidity format to our internal market format
-      const { marketsByToken, auctionLiquidityIndex } = await this.parseAuction(auction, discoveryTimeoutMs);
+      const { marketsByToken, auctionMarkets, auctionLiquidityIndex } = await this.parseAuction(auction, discoveryTimeoutMs);
 
       if (Object.keys(marketsByToken).length === 0) {
         logger.warn('No valid markets parsed from auction');
@@ -3995,13 +4021,8 @@ export class CoWAdapter {
 
       // Match orders in pairs and rings, routing the remainder through auction pools.
       let batchMatches: BatchMatch[] = [];
-      const auctionMarkets: MarketsByToken = {};
-      for (const [token, list] of Object.entries(marketsByToken)) {
-        const usable = list.filter(m => m.auctionLiquidityIndex !== undefined);
-        if (usable.length > 0) auctionMarkets[token.toLowerCase()] = usable;
-      }
       try {
-        batchMatches = await this.batchMatcher.findMatches(parsedOrders, auctionMarkets, referencePrices);
+        batchMatches = await this.batchMatcher.findMatches(parsedOrders, auctionMarkets, referencePrices, Math.min(400, routingTimeLeft() * 0.25));
       } catch (error) {
         logger.warn('Batch matching failed', { error: error instanceof Error ? error.message : String(error) });
       }
@@ -4045,20 +4066,21 @@ export class CoWAdapter {
           marketsForGA = preloader.filterToCachedPools(this.cachedMarketsByToken);
           logger.info(`🔧 GA using ${preloader.getCachedPoolCount()} cached pools (filtered from ${Object.values(this.cachedMarketsByToken).flat().length} total)`);
         }
+        marketsForGA = this.withAuctionPools(marketsForGA, auctionMarkets);
 
         // Use routingOrders (with underlying tokens substituted) for route discovery
         // Local search first; the GA covers orders it could not route, because it
         // can also quote V3 pools on-chain. COW_ROUTER=ga restores the old behavior.
         if (process.env.COW_ROUTER === 'ga') {
-          gaSplitRoutes = await this.geneticRouter.findOptimalRoutes(routingOrders, marketsForGA);
+          gaSplitRoutes = await this.geneticRouter.findOptimalRoutes(routingOrders, marketsForGA, geneticBudgetMs());
         } else {
-          const searchMarkets: MarketsByToken = { ...marketsForGA };
-          for (const [token, list] of Object.entries(auctionMarkets)) searchMarkets[token] = [...list, ...(searchMarkets[token] || [])];
-          gaSplitRoutes = await this.localRouter.findOptimalRoutes(routingOrders, searchMarkets);
+          this.localRouter.setTimeBudget(Math.min(gaBudgetMs, routingTimeLeft() * 0.5));
+          gaSplitRoutes = await this.localRouter.findOptimalRoutes(routingOrders, marketsForGA);
           const routed = new Set(gaSplitRoutes.map(x => x.order.uid));
           const missed = routingOrders.filter(o => !routed.has(o.uid));
-          if (missed.length > 0 && Date.now() - startTime < 1000) {
-            gaSplitRoutes.push(...await this.geneticRouter.findOptimalRoutes(missed, marketsForGA));
+          const budget = geneticBudgetMs();
+          if (missed.length > 0 && budget >= 80) {
+            gaSplitRoutes.push(...await this.geneticRouter.findOptimalRoutes(missed, marketsForGA, budget));
           }
         }
 
@@ -4128,13 +4150,6 @@ export class CoWAdapter {
       // Process in chunks to avoid OOM (each routeOrderViaDirectQuotes spawns ~15 promises)
       type RouteResult = { order: ParsedOrder; route: OrderExecutionPath | null; error: string | null };
       const routeResults: RouteResult[] = [];
-
-      const effectiveComputeBudgetMs =
-        computeBudget !== undefined && computeBudget > 0
-          ? Math.min(computeBudget, 3500)
-          : 2800;
-      const FINALIZE_BUFFER_MS = 600;
-      const globalDeadlineMs = Math.max(500, effectiveComputeBudgetMs - FINALIZE_BUFFER_MS);
 
       for (let i = 0; i < ordersToRoute.length; i += this.MAX_CONCURRENT_ROUTING) {
         // Global time budget check - bail out early to leave time for
@@ -4311,7 +4326,7 @@ export class CoWAdapter {
             // NOTE: order.sellToken is already transformed to underlying for aTokens
             // Prefer markets carrying an auctionLiquidityIndex so we can emit valid
             // interactions; only those produce a settleable solution.
-            const sellMarkets = this.cachedMarketsByToken[order.sellToken.toLowerCase()] || [];
+            const sellMarkets = marketsByToken[order.sellToken.toLowerCase()] || [];
             const directMatches = sellMarkets.filter(m =>
               m.tokens.map(t => t.toLowerCase()).includes(order.buyToken.toLowerCase())
             );

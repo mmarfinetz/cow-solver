@@ -2,8 +2,11 @@ import { BigNumber } from 'ethers';
 import { MarketsByToken } from '../types';
 import { ParsedOrder } from './OrderSettlementEngine';
 import { LocalSearchRouter, RoutedPlan, scalePlan } from './routing/LocalSearchRouter';
+import { within } from './utils/within';
 
 const ONE_ETHER = BigNumber.from(10).pow(18);
+const MAX_UINT256 = BigNumber.from(2).pow(256).sub(1);
+const MAX_LONG_CYCLES = 200; // per ring length
 const num = (b: BigNumber) => parseFloat(b.toString());
 
 export interface BatchMatch {
@@ -33,8 +36,8 @@ export class BatchMatcher {
   constructor(private router: LocalSearchRouter, config?: Partial<BatchMatcherConfig>) { this.config = { ...DEFAULTS, ...config }; }
 
   /** @param ref reference prices, wei per 1e18 token atoms */
-  async findMatches(orders: ParsedOrder[], markets: MarketsByToken, ref: Map<string, BigNumber>): Promise<BatchMatch[]> {
-    const deadline = Date.now() + this.config.timeBudgetMs;
+  async findMatches(orders: ParsedOrder[], markets: MarketsByToken, ref: Map<string, BigNumber>, budgetMs = this.config.timeBudgetMs): Promise<BatchMatch[]> {
+    const deadline = Date.now() + budgetMs, left = () => Math.max(0, deadline - Date.now());
     const edges = new Map<string, Map<string, ParsedOrder[]>>();
     for (const o of orders) {
       const ps = ref.get(o.sellToken), pb = ref.get(o.buyToken);
@@ -49,11 +52,11 @@ export class BatchMatcher {
 
     const solo = new Map<string, BigNumber>();
     const found: BatchMatch[] = [];
-    for (const cycle of this.cycles(edges)) {
+    for (const cycle of this.cycles(edges, val)) {
       if (Date.now() >= deadline) break;
       let group = cycle.flatMap((t, i) => edges.get(t)!.get(cycle[(i + 1) % cycle.length])!);
       for (let tries = 0; tries < 6 && Date.now() < deadline; tries++) {
-        const m = await this.settle(cycle, group, markets, ref, deadline);
+        const m = await within(left(), this.settle(cycle, group, markets, ref, deadline));
         if (!m) break;
         const bad: ParsedOrder[] = [];
         for (const o of group) {
@@ -74,17 +77,28 @@ export class BatchMatcher {
     }).slice(0, this.config.maxMatches);
   }
 
-  /** Simple cycles, shortest first, each listed once (starting at its smallest token). */
-  private cycles(edges: Map<string, Map<string, ParsedOrder[]>>): string[][] {
+  /**
+   * Simple cycles, each listed once (starting at its smallest token): every
+   * pair, then longer rings by length. Within a length the most value that can
+   * be matched comes first, so the time budget goes to the best candidates.
+   */
+  private cycles(edges: Map<string, Map<string, ParsedOrder[]>>, val: (o: ParsedOrder) => number): string[][] {
+    const volume = (a: string, b: string) => (edges.get(a)?.get(b) || []).reduce((x, o) => x + val(o), 0);
+    const matchable = (c: string[]) => Math.min(...c.map((t, i) => volume(t, c[(i + 1) % c.length])));
     const out: string[][] = [];
-    const walk = (path: string[]) => {
-      for (const next of edges.get(path[path.length - 1])?.keys() || []) {
-        if (next === path[0] && path.length >= 2) out.push([...path]);
-        else if (path.length < this.config.maxCycle && next > path[0] && !path.includes(next) && out.length < 200) walk([...path, next]);
-      }
-    };
-    for (const t of edges.keys()) walk([t]);
-    return out.sort((a, b) => a.length - b.length);
+    for (let length = 2; length <= this.config.maxCycle; length++) {
+      const found: string[][] = [], limit = length === 2 ? Infinity : MAX_LONG_CYCLES;
+      const walk = (path: string[]) => {
+        for (const next of edges.get(path[path.length - 1])?.keys() || []) {
+          if (found.length >= limit) return;
+          if (path.length === length) { if (next === path[0]) found.push([...path]); }
+          else if (next > path[0] && !path.includes(next)) walk([...path, next]);
+        }
+      };
+      for (const t of edges.keys()) walk([t]);
+      out.push(...found.map(c => ({ c, v: matchable(c) })).sort((a, b) => b.v - a.v).map(x => x.c));
+    }
+    return out;
   }
 
   /**
@@ -161,12 +175,12 @@ export class BatchMatcher {
   }
 
   private async finish(tokens: string[], orders: ParsedOrder[], p: Map<string, number>, f: { a: string; b: string }[], plans: RoutedPlan[], ref: Map<string, BigNumber>, exact?: Map<string, BigNumber>): Promise<BatchMatch | null> {
-    const top = Math.max(...p.values()), prices = exact || new Map<string, BigNumber>();
-    // Keep all 53 bits of each price, however far apart the tokens' values are.
-    if (!exact) for (const t of tokens) { let v = p.get(t)! / top, k = 0; while (v < 2 ** 52 && k < 200) { v *= 2; k++; } prices.set(t, BigNumber.from(BigInt(Math.round(v)).toString()).mul(BigNumber.from(2).pow(200 - k))); }
+    const prices = exact || scalePrices(tokens, orders, p); if (!prices) return null;
     const bal = new Map(tokens.map(t => [t, BigNumber.from(0)])), executedBuy = new Map<string, BigNumber>(); let surplus = BigNumber.from(0);
     for (const o of orders) {
-      const pb = prices.get(o.buyToken)!, buy = o.sellAmount.mul(prices.get(o.sellToken)!).add(pb).sub(1).div(pb); // as the settlement contract rounds
+      const pb = prices.get(o.buyToken)!, paid = o.sellAmount.mul(prices.get(o.sellToken)!), buy = paid.add(pb).sub(1).div(pb); // as the settlement contract rounds
+      // The settlement contract multiplies amounts by prices in checked uint256.
+      if (paid.add(pb).gt(MAX_UINT256) || o.buyAmount.mul(pb).gt(MAX_UINT256) || buy.mul(pb).gt(MAX_UINT256)) return null;
       executedBuy.set(o.uid, buy);
       bal.set(o.sellToken, bal.get(o.sellToken)!.add(o.sellAmount)); bal.set(o.buyToken, bal.get(o.buyToken)!.sub(buy));
       surplus = surplus.add(buy.sub(o.buyAmount).mul(ref.get(o.buyToken)!).div(ONE_ETHER));
@@ -182,4 +196,25 @@ export class BatchMatcher {
     if ([...bal.values()].some(b => b.lt(0))) return null;
     return { orders, prices, executedBuy, residual, surplus };
   }
+}
+
+/**
+ * Integer prices proportional to `p`, keeping as many of the 53 bits of each as
+ * fit. The scale is set by the largest amount * price, which must stay well
+ * inside uint256 for the settlement contract.
+ */
+function scalePrices(tokens: string[], orders: ParsedOrder[], p: Map<string, number>): Map<string, BigNumber> | null {
+  const top = Math.max(...p.values()), amount = new Map(tokens.map(t => [t, 1]));
+  const seen = (t: string, x: number) => amount.set(t, Math.max(amount.get(t)!, x));
+  for (const o of orders) { seen(o.sellToken, num(o.sellAmount)); seen(o.buyToken, num(o.buyAmount)); seen(o.buyToken, num(o.sellAmount) * p.get(o.sellToken)! / p.get(o.buyToken)!); }
+  const largest = Math.max(...tokens.map(t => amount.get(t)! * (p.get(t)! / top)));
+  const bits = Math.min(160, 250 - Math.ceil(Math.log2(largest)));
+  if (!Number.isFinite(bits) || bits < 1) return null;
+  const out = new Map<string, BigNumber>();
+  for (const t of tokens) {
+    const e = Math.floor(Math.log2(p.get(t)! / top)), keep = Math.min(52, bits + e); if (keep < 0) return null;
+    const mantissa = BigNumber.from(BigInt(Math.round(p.get(t)! / top * 2 ** (keep - e))).toString());
+    out.set(t, mantissa.mul(BigNumber.from(2).pow(bits + e - keep)));
+  }
+  return out;
 }
