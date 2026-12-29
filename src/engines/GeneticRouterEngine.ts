@@ -34,6 +34,9 @@ export interface GARouterConfig {
     maxSplitPaths: number; // Maximum paths for split-flow
     tournamentSize: number;
     convergenceThreshold: number;
+    // Set false to use the whole time budget. The default check stops after two
+    // generations that improve by under 1%, which is more than most splits gain.
+    earlyStop?: boolean;
     timeBudgetMs: number; // Anytime operation budget
     minProfitThreshold: BigNumber;
     maxGasCost: BigNumber;
@@ -1693,7 +1696,7 @@ export class GeneticRouterEngine {
             }
 
             // Check convergence
-            if (this.checkConvergence()) {
+            if (this.config.earlyStop !== false && this.checkConvergence()) {
                 logDebug("GA converged early", { gen: this.generation } as any);
                 break;
             }
