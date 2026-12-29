@@ -25,6 +25,8 @@ export interface ReplayRow {
   v2: ReplayAttempt | null; v2v3: ReplayAttempt | null; note?: string;
 }
 
+export class RateLimited extends Error { constructor(public retryAfterMs = 0) { super('rate limited'); } }
+
 /** Score of a trade as CoW computes it: surplus over the limit price, in wei. */
 export function tradeScore(order: ApiOrder, sell: BigNumber, buy: BigNumber, buyPrice: BigNumber): BigNumber {
   const S = BigNumber.from(order.sellAmount), B = BigNumber.from(order.buyAmount);
@@ -43,6 +45,9 @@ export class CompetitionReplay {
   private stopped = false;
   private rows: ReplayRow[] = [];
   private errors = 0;
+  private rateLimited = 0;
+  private resumeAt = 0;
+  private waitMs = 0;
   private lastError = '';
   private auctions = 0;
   private bytes = 0;
@@ -51,24 +56,32 @@ export class CompetitionReplay {
   constructor(private pools: PoolReader, private api = 'https://api.cow.fi/arbitrum_one', private dir = 'data/research/replay',
     private get: (url: string) => Promise<any> = getJson, private isBusy: () => boolean = () => false) {}
 
-  async start(intervalMs = Number(process.env.REPLAY_INTERVAL_MS) || 15000): Promise<void> {
+  async start(intervalMs = Number(process.env.REPLAY_INTERVAL_MS) || 60000): Promise<void> {
     await this.load();
     logger.info(`Competition replay started, every ${intervalMs / 1000}s, ${this.rows.length} earlier results loaded`);
     setInterval(() => { void this.tick(); }, Math.max(5000, intervalMs));
   }
 
   async tick(): Promise<void> {
-    if (this.busy || this.stopped || this.isBusy()) return; // live auctions come first
+    if (this.busy || this.stopped || this.isBusy() || Date.now() < this.resumeAt) return; // live auctions come first
     this.busy = true;
     try {
       const c: Competition = await this.get(`${this.api}/api/v2/solver_competition/latest`);
       if (c.auctionId === this.lastId) return;
       this.lastId = c.auctionId;
+      this.waitMs = 0;
       const rows = await this.replay(c);
       this.auctions++;
       await this.save(rows);
       for (const r of rows) logger.info(`[Replay] auction ${r.auctionId} ${r.valueEth.toFixed(3)} ETH: V2 ${where(r.v2, r)}, V2+V3 ${where(r.v2v3, r)}${r.note ? ` (${r.note})` : ''}`);
     } catch (e) {
+      if (e instanceof RateLimited) { // wait as long as the API asks, or double the pause each time up to 15 minutes
+        this.rateLimited++;
+        this.waitMs = Math.max(e.retryAfterMs, Math.min(900000, this.waitMs ? this.waitMs * 2 : 120000));
+        this.resumeAt = Date.now() + this.waitMs;
+        logger.info(`[Replay] rate limited, pausing ${Math.round(this.waitMs / 1000)}s`);
+        return;
+      }
       this.errors++; this.lastError = e instanceof Error ? e.message.slice(0, 200) : String(e);
       logger.warn(`[Replay] ${this.lastError}`);
     } finally { this.busy = false; }
@@ -132,7 +145,7 @@ export class CompetitionReplay {
     };
     return {
       auctionsThisRun: this.auctions, orders: this.rows.length, formulaMatches: this.rows.filter(r => r.formulaMatches).length,
-      v2: part('v2'), v2v3: part('v2v3'), errors: this.errors, lastError: this.lastError, stopped: this.stopped, recent: this.rows.slice(-20),
+      v2: part('v2'), v2v3: part('v2v3'), rateLimited: this.rateLimited, pausedForSeconds: Math.max(0, Math.round((this.resumeAt - Date.now()) / 1000)), errors: this.errors, lastError: this.lastError, stopped: this.stopped, recent: this.rows.slice(-20),
     };
   }
 
@@ -177,6 +190,7 @@ function where(a: ReplayAttempt | null, r: ReplayRow) { return a ? `rank ${a.ran
 
 async function getJson(url: string): Promise<any> {
   const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(10000) });
+  if (res.status === 429) throw new RateLimited((Number(res.headers.get('retry-after')) || 0) * 1000);
   if (!res.ok) throw new Error(`${res.status} from ${new URL(url).pathname.slice(0, 60)}`);
   return res.json();
 }

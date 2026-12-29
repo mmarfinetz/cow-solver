@@ -3,7 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { BigNumber, ethers } from 'ethers';
-import { CompetitionReplay, tradeScore, ApiOrder } from '../../src/cow/research/CompetitionReplay';
+import { CompetitionReplay, RateLimited, tradeScore, ApiOrder } from '../../src/cow/research/CompetitionReplay';
 import { ArbitrumPoolReader } from '../../src/cow/research/ArbitrumPoolReader';
 import { v2FeeBps, getPoolIndex } from '../../src/cow/pools/PoolIndexLoader';
 
@@ -33,6 +33,12 @@ describe('Competition replay', () => {
     expect(win.s.recent[0].v2v3!.rank).to.equal(1); expect(win.s.recent[0].v2v3!.gapBps).to.be.lessThan(0); expect(win.s.recent[0].formulaMatches).to.equal(true);
     expect(win.s.recent[0].v2).to.equal(null);
     const lose = await run('170400000000000000000000'); expect(lose.s.recent[0].v2v3!.rank).to.equal(17); expect(lose.s.v2v3.validBids).to.equal(0);
+  });
+
+  it('stops asking after a rate limit until the pause ends', async () => {
+    let calls = 0; const r = new CompetitionReplay({} as any, 'x', os.tmpdir(), async () => { calls++; throw new RateLimited(300000); });
+    await r.tick(); await r.tick(); await r.tick();
+    expect(calls).to.equal(1); expect(r.summary().pausedForSeconds).to.be.greaterThan(290); expect(r.summary().errors).to.equal(0);
   });
 
   it('decodes pool state, applies live Camelot fees and skips stable pools', async () => {
