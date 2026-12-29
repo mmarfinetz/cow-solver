@@ -28,6 +28,8 @@ import { KyberDMMPool } from '../markets/KyberDMMPool';
 import { DODOV2Pool } from '../markets/DODOV2Pool';
 import { GasEstimator } from './utils/GasEstimator';
 import { normalizeAuctionLiquidity } from './utils/ApiLiquidityNormalizer';
+import { LocalSearchRouter } from './routing/LocalSearchRouter';
+import { BatchMatcher, BatchMatch } from './BatchMatcher';
 import { solverMetrics, AuctionMetrics } from './monitoring/SolverMetrics';
 import { getChainConfig, MAINNET_CONFIG, ARBITRUM_CONFIG } from '../config/chains';
 import { MulticallService } from '../services/MulticallService';
@@ -58,6 +60,8 @@ export class CoWAdapter {
   private oracleManager: OracleManager;
   private gasEstimator: GasEstimator;
   private geneticRouter: GeneticCoWRouter;
+  private localRouter = new LocalSearchRouter();
+  private batchMatcher = new BatchMatcher(this.localRouter);
   private splitRoutingGA: CoWSplitRoutingGA;
   private protocolAdapter: ProtocolAdapter;
 
@@ -2741,6 +2745,15 @@ export class CoWAdapter {
           logger.warn(`🚫 Dropping solution ${solution.id}: trade references unknown order ${String(trade.order).substring(0, 10)}…`);
           return false;
         }
+        // Fill-or-kill orders must execute completely.
+        if (trade.kind === 'fulfillment' && !order.partiallyFillable) {
+          const target = BigNumber.from(order.kind === 'sell' ? order.sellAmount : order.buyAmount);
+          const executed = BigNumber.from(trade.executedAmount).add(order.kind === 'sell' ? trade.fee || '0' : '0');
+          if (!executed.eq(target)) {
+            logger.debug(`Dropping solution ${solution.id}: partial fill of a fill-or-kill order`);
+            return false;
+          }
+        }
         // A fulfillment can never execute more than the order's sell amount.
         try {
           if (
@@ -2769,6 +2782,27 @@ export class CoWAdapter {
 
       return true;
     });
+  }
+
+  /** One solution for a matched pair or ring plus the pool trades for its remainder. */
+  private async buildBatchSolution(
+    match: BatchMatch, id: number, externalPrices: Map<string, BigNumber>, liquidityIndex?: AuctionPoolMatcherIndex
+  ): Promise<CoWSolution | null> {
+    const solution: CoWSolution = { id, prices: {}, trades: [], interactions: [] };
+    match.prices.forEach((price, token) => { solution.prices[token] = price.toString(); });
+    let score = BigNumber.from(0);
+    for (const order of match.orders) {
+      solution.trades.push({ kind: 'fulfillment', order: order.uid, executedAmount: order.sellAmount.toString() });
+      const price = this.resolveBuyTokenPrice(externalPrices, order.buyToken, 'batch-match');
+      if (price) score = score.add(match.executedBuy.get(order.uid)!.sub(order.buyAmount).mul(price).div(this.PRECISION));
+    }
+    for (const plan of match.residual) for (const leg of plan.legs) {
+      const interactions = await this.computeRouteInteractions(leg.path, leg.tokens, leg.input, liquidityIndex);
+      if (interactions.length !== leg.path.length) return null; // the remainder must trade in full
+      solution.interactions.push(...interactions);
+    }
+    solution.score = score.toString();
+    return solution;
   }
 
   /**
@@ -3929,6 +3963,7 @@ export class CoWAdapter {
 
       // Set the dynamic time budget on the genetic router
       this.geneticRouter.setTimeBudget(gaBudgetMs);
+      this.localRouter.setTimeBudget(gaBudgetMs);
       this.splitRoutingGA.setTimeBudget(gaBudgetMs);
 
       // Step 1: Convert CoW liquidity format to our internal market format
@@ -3948,10 +3983,28 @@ export class CoWAdapter {
       logger.debug(`Parsed ${parsedOrders.length} orders, found ${cows.length} CoW matches`);
 
       // Then, find liquidity routes for remaining orders using ORDER SETTLEMENT ENGINE
-      const settledOrderUids = new Set(
-        cows.flatMap(cow => [cow.buyOrder.uid, cow.sellOrder.uid])
-      );
-      const remainingOrders = parsedOrders.filter(o => !settledOrderUids.has(o.uid));
+      // Matched orders stay in: a match is one candidate solution, and a partial
+      // match leaves volume that still needs a route.
+      const remainingOrders = parsedOrders;
+
+      const referencePrices = new Map<string, BigNumber>();
+      for (const [token, info] of Object.entries(auction.tokens || {})) {
+        try { if (info.referencePrice) referencePrices.set(token.toLowerCase(), BigNumber.from(info.referencePrice)); } catch { /* unpriced */ }
+      }
+      this.localRouter.setGasContext(BigNumber.from(auction.effectiveGasPrice || '0'), referencePrices);
+
+      // Match orders in pairs and rings, routing the remainder through auction pools.
+      let batchMatches: BatchMatch[] = [];
+      const auctionMarkets: MarketsByToken = {};
+      for (const [token, list] of Object.entries(marketsByToken)) {
+        const usable = list.filter(m => m.auctionLiquidityIndex !== undefined);
+        if (usable.length > 0) auctionMarkets[token.toLowerCase()] = usable;
+      }
+      try {
+        batchMatches = await this.batchMatcher.findMatches(parsedOrders, auctionMarkets, referencePrices);
+      } catch (error) {
+        logger.warn('Batch matching failed', { error: error instanceof Error ? error.message : String(error) });
+      }
 
       // ATOKEN ROUTING FIX: Detect aTokens in sell orders and transform for routing
       // aTokens (like aLINK, aUSDC) aren't in DEX pools, but their underlying tokens are.
@@ -3994,7 +4047,20 @@ export class CoWAdapter {
         }
 
         // Use routingOrders (with underlying tokens substituted) for route discovery
-        gaSplitRoutes = await this.geneticRouter.findOptimalRoutes(routingOrders, marketsForGA);
+        // Local search first; the GA covers orders it could not route, because it
+        // can also quote V3 pools on-chain. COW_ROUTER=ga restores the old behavior.
+        if (process.env.COW_ROUTER === 'ga') {
+          gaSplitRoutes = await this.geneticRouter.findOptimalRoutes(routingOrders, marketsForGA);
+        } else {
+          const searchMarkets: MarketsByToken = { ...marketsForGA };
+          for (const [token, list] of Object.entries(auctionMarkets)) searchMarkets[token] = [...list, ...(searchMarkets[token] || [])];
+          gaSplitRoutes = await this.localRouter.findOptimalRoutes(routingOrders, searchMarkets);
+          const routed = new Set(gaSplitRoutes.map(x => x.order.uid));
+          const missed = routingOrders.filter(o => !routed.has(o.uid));
+          if (missed.length > 0 && Date.now() - startTime < 1000) {
+            gaSplitRoutes.push(...await this.geneticRouter.findOptimalRoutes(missed, marketsForGA));
+          }
+        }
 
         for (const splitRoute of gaSplitRoutes) {
           gaRoutesByOrder.set(splitRoute.order.uid, splitRoute);
@@ -4363,6 +4429,11 @@ export class CoWAdapter {
         logger.debug(`Built ${cowSolutionsBuilt} CoW solutions from ${cows.length} matches`);
       }
 
+      for (const match of batchMatches) {
+        const solution = await this.buildBatchSolution(match, solutionId++, externalPrices, auctionLiquidityIndex);
+        if (solution) solutions.push(solution);
+      }
+
       // Build solutions from direct DEX quote routes
       for (const execution of liquiditySettlements) {
         try {
@@ -4617,6 +4688,7 @@ class DiscoveredV3Market implements EthMarket {
   public readonly protocol: string;
   public readonly tokenAddress: string;
   public readonly feeTier: number;  // Exposed for routing
+  public readonly placeholderQuotes = true; // getTokensOut is not a real quote
 
   constructor(
     address: string,

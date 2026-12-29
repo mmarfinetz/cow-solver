@@ -51,3 +51,34 @@ Local search took under 0.6 s in every run. For 1 WETH orders the limit is loose
 These batches are constructed, not real auctions. Matching is assumed at the mid price, with no limit prices and no gas for token transfers.
 
 Run: `npx tsx scripts/bench/method_comparison.ts`
+
+## In the solver: local search and batch matching
+
+`src/cow/routing/LocalSearchRouter.ts` now routes orders first. The GA only gets orders local search could not route. `COW_ROUTER=ga` restores the old order. `src/cow/BatchMatcher.ts` settles opposing orders and rings of up to four tokens, and trades the remainder in the same solution.
+
+Shortfall from the upper limit, before gas, WETH to USDC. The GA is the solver's production configuration, averaged over 10 runs.
+
+| Block | WETH | Local search (bps) | GA (bps) | Local search gains |
+|---|---|---|---|---|
+| 19100000 | 50 | 0.006 | 0.089 | $1 |
+| 19100000 | 200 | 0.000 | 0.298 | $14 |
+| 19100000 | 500 | 0.003 | 0.746 | $84 |
+| 23635162 | 50 | 0.191 | 6.339 | $117 |
+| 23635162 | 200 | 0.253 | about 18 | about $1,350 |
+| 23635162 | 500 | 0.432 | 42.187 | $7,928 |
+
+At 10 WETH both pick the same single route. Local search took 13 to 71 ms per order.
+
+A match is kept only if exact integer balances cover every payout, every limit holds, and no order does worse than when routed alone. The last rule rejects the constructed ring at block 19100000, where one order would lose about 14 bps.
+
+## What real auctions look like
+
+`benchmarks/real/real-competitions-2026-12-29.json` holds eight recent mainnet results from CoW's public API (auctions 14563000 to 14571199). It has bids, scores and winners, but no order limits and no pools.
+
+- 15 winning solutions. None matched opposing orders or a ring. Two filled several orders at once.
+- Each auction filled 1 to 4 orders out of about 6,600 open.
+- Of the 9 winning orders with rival bids, the largest (111 ETH) was won by 0.003 bps of its size. The others ranged from 0.02 bps upward.
+
+Eight auctions is a small sample. Testing the solver itself needs full auctions with pools. Setting `ORDERFLOW_RESEARCH_ENABLED=true` on the deployed solver now saves each one as `auction.raw.json` under `data/research`, which needs persistent storage to survive a redeploy.
+
+Run: `npx tsx scripts/bench/production_routers.ts`

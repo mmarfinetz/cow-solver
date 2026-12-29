@@ -194,6 +194,9 @@ export class OrderflowRecorder {
           path.join(auctionDir, 'orders.json'),
           JSON.stringify(orders, null, 2)
         ),
+        // The untouched auction. The derived files drop pool weights, ticks and
+        // reference prices, which a replay needs.
+        fs.promises.writeFile(path.join(auctionDir, 'auction.raw.json'), JSON.stringify(auction)),
         fs.promises.writeFile(
           path.join(auctionDir, 'liquidity.json'),
           JSON.stringify(liquidity, null, 2)
