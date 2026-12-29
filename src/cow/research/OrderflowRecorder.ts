@@ -11,6 +11,8 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { gzip } from 'zlib';
+import { promisify } from 'util';
 import { CoWAuction, CoWOrder, CoWLiquidity, CoWSolution } from '../types';
 import logger from '../../utils/logger';
 
@@ -118,6 +120,13 @@ export class OrderflowRecorder {
   private readonly dataDir: string;
   private readonly enabled: boolean;
   private writeQueue: Promise<void> = Promise.resolve();
+  /** Save only the compressed auction, our solutions and the summary. */
+  private readonly rawOnly = process.env.ORDERFLOW_RAW_ONLY === 'true';
+  /** Stop recording at this size so a volume never fills up. */
+  private readonly maxBytes = (Number(process.env.ORDERFLOW_MAX_MB) || 400) * 1024 * 1024;
+  private bytesUsed = 0;
+  private pending = 0;
+  private full = false;
 
   // In-memory aggregates (for fast queries without reading files)
   private tokenPairCounts: Map<string, number> = new Map();
@@ -147,7 +156,12 @@ export class OrderflowRecorder {
     solutions?: CoWSolution[],
     solveTimeMs?: number
   ): void {
-    if (!this.enabled) return;
+    if (!this.enabled || this.full) return;
+    // Auctions can hold thousands of orders. Skip one rather than queue without limit.
+    if (this.pending >= 3) {
+      logger.warn(`OrderflowRecorder busy, skipping auction ${auction.id}`);
+      return;
+    }
 
     const timestamp = new Date().toISOString();
     const date = timestamp.split('T')[0];
@@ -180,6 +194,26 @@ export class OrderflowRecorder {
     // Update in-memory aggregates
     this.updateAggregates(orders, liquidity);
 
+    this.pending++;
+    this.queueWrite(async () => {
+      try {
+        const dir = path.join(this.dataDir, network, date, String(auction.id));
+        const packed = await promisify(gzip)(JSON.stringify({ network, env, timestamp, solveTimeMs, auction, solutions }));
+        if (this.bytesUsed + packed.length > this.maxBytes) {
+          this.full = true;
+          logger.warn(`OrderflowRecorder reached ${Math.round(this.maxBytes / 1048576)} MB, recording stopped`);
+          return;
+        }
+        await fs.promises.mkdir(dir, { recursive: true });
+        await fs.promises.writeFile(path.join(dir, 'auction.raw.json.gz'), packed);
+        this.bytesUsed += packed.length;
+        if (this.rawOnly) await fs.promises.writeFile(path.join(dir, 'summary.json'), JSON.stringify(summary));
+      } finally {
+        this.pending--;
+      }
+    });
+    if (this.rawOnly) return;
+
     // Queue async writes
     this.queueWrite(async () => {
       const auctionDir = path.join(this.dataDir, network, date, auction.id);
@@ -194,9 +228,6 @@ export class OrderflowRecorder {
           path.join(auctionDir, 'orders.json'),
           JSON.stringify(orders, null, 2)
         ),
-        // The untouched auction. The derived files drop pool weights, ticks and
-        // reference prices, which a replay needs.
-        fs.promises.writeFile(path.join(auctionDir, 'auction.raw.json'), JSON.stringify(auction)),
         fs.promises.writeFile(
           path.join(auctionDir, 'liquidity.json'),
           JSON.stringify(liquidity, null, 2)
@@ -493,10 +524,20 @@ export class OrderflowRecorder {
   private async ensureDirectories(): Promise<void> {
     try {
       await fs.promises.mkdir(this.dataDir, { recursive: true });
+      this.bytesUsed = await dirSize(this.dataDir);
     } catch (err) {
       logger.warn(`Failed to create research directory: ${(err as Error).message}`);
     }
   }
+}
+
+async function dirSize(dir: string): Promise<number> {
+  let total = 0;
+  for (const e of await fs.promises.readdir(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    total += e.isDirectory() ? await dirSize(p) : (await fs.promises.stat(p)).size;
+  }
+  return total;
 }
 
 export interface ResearchStats {

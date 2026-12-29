@@ -52,6 +52,8 @@ RUN echo "=== FINAL BUILD CHECK ===" && \
 
 # Non-root user for security
 RUN addgroup -g 1001 -S nodejs && adduser -S nodejs -u 1001
+# Auction recordings go here. Mount a volume at this path to keep them.
+RUN mkdir -p /app/data/research && chown -R nodejs /app/data
 USER nodejs
 
 EXPOSE 8000

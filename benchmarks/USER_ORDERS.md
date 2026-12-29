@@ -79,6 +79,6 @@ A match is kept only if exact integer balances cover every payout, every limit h
 - Each auction filled 1 to 4 orders out of about 6,600 open.
 - Of the 9 winning orders with rival bids, the largest (111 ETH) was won by 0.003 bps of its size. The others ranged from 0.02 bps upward.
 
-Eight auctions is a small sample. Testing the solver itself needs full auctions with pools. Setting `ORDERFLOW_RESEARCH_ENABLED=true` on the deployed solver now saves each one as `auction.raw.json` under `data/research`, which needs persistent storage to survive a redeploy.
+Eight auctions is a small sample. Testing the solver itself needs full auctions with pools. Setting `ORDERFLOW_RESEARCH_ENABLED=true` on the deployed solver now saves each one as `auction.raw.json.gz` under `data/research`, which needs persistent storage to survive a redeploy. Set `ORDERFLOW_RAW_ONLY=true` to skip the larger derived files. Recording stops at `ORDERFLOW_MAX_MB` of raw auctions (default 400).
 
 Run: `npx tsx scripts/bench/production_routers.ts`
