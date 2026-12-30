@@ -28,6 +28,7 @@ import { DODOV2Pool } from '../markets/DODOV2Pool';
 import { GasEstimator } from './utils/GasEstimator';
 import { normalizeAuctionLiquidity } from './utils/ApiLiquidityNormalizer';
 import { LocalSearchRouter } from './routing/LocalSearchRouter';
+import { easiestFirst } from './routing/orderPriority';
 import { BatchMatcher, BatchMatch } from './BatchMatcher';
 import { solverMetrics, AuctionMetrics } from './monitoring/SolverMetrics';
 import { getChainConfig, MAINNET_CONFIG, ARBITRUM_CONFIG } from '../config/chains';
@@ -766,10 +767,9 @@ export class CoWAdapter {
     return { marketsByToken: relevantMarkets, auctionMarkets, orders, auctionLiquidityIndex };
   }
 
-  /** The sell and buy token of each order, to have V3 pools ready for, largest orders first. Aave tokens are routed as the token they wrap. */
+  /** The sell and buy token of each order, to have V3 pools ready for, in the order they will be routed. Aave tokens are routed as the token they wrap. */
   private v3Pairs(auction: CoWAuction): [string, string][] {
-    const value = (o: any) => { try { return Number(o.sellAmount) * Number(auction.tokens?.[o.sellToken]?.referencePrice || 0); } catch { return 0; } };
-    return [...(auction.orders || [])].sort((a, b) => value(b) - value(a))
+    return easiestFirst(auction.orders || [], t => auction.tokens?.[t]?.referencePrice, auction.effectiveGasPrice || '0')
       .map((o): [string, string] => [detectAToken(o.sellToken, this.networkName).underlyingToken || o.sellToken, o.buyToken]);
   }
 
@@ -4035,16 +4035,17 @@ export class CoWAdapter {
       const cows = this.settlementEngine.findCoincidenceOfWants(parsedOrders);
       logger.debug(`Parsed ${parsedOrders.length} orders, found ${cows.length} CoW matches`);
 
-      // Then, find liquidity routes for remaining orders using ORDER SETTLEMENT ENGINE
-      // Matched orders stay in: a match is one candidate solution, and a partial
-      // match leaves volume that still needs a route.
-      const remainingOrders = parsedOrders;
-
       const referencePrices = new Map<string, BigNumber>();
       for (const [token, info] of Object.entries(auction.tokens || {})) {
         try { if (info.referencePrice) referencePrices.set(token.toLowerCase(), BigNumber.from(info.referencePrice)); } catch { /* unpriced */ }
       }
       localRouter.setGasContext(BigNumber.from(auction.effectiveGasPrice || '0'), referencePrices);
+
+      // Then, find liquidity routes for remaining orders using ORDER SETTLEMENT ENGINE
+      // Matched orders stay in: a match is one candidate solution, and a partial
+      // match leaves volume that still needs a route. Every search below may run out
+      // of time or take only the first few, so the easiest orders to fill come first.
+      const remainingOrders = easiestFirst(parsedOrders, t => referencePrices.get(t), auction.effectiveGasPrice || '0');
 
       // Match orders in pairs and rings, routing the remainder through auction pools.
       let batchMatches: BatchMatch[] = [];
@@ -4150,7 +4151,7 @@ export class CoWAdapter {
 
       // Decide which orders to attempt direct DEX quote routing for.
       // - Large auction + GA succeeded: skip (already have routes, stay within time/memory)
-      // - Large auction + GA failed: route a small subset (top orders by value) to avoid returning 0 routes
+      // - Large auction + GA failed: route a small subset (the easiest to fill) to avoid returning 0 routes
       // - Small auction: route up to MAX_ORDERS_TO_ROUTE
       // NOTE: Use routingOrders (with underlying tokens substituted for aTokens) for direct DEX routing
       let ordersToRoute: ParsedOrder[] = [];
@@ -4158,18 +4159,8 @@ export class CoWAdapter {
         ordersToRoute = [];
         logger.debug(`Skipping direct routing: ${gaRouteCount} GA routes already found`);
       } else if (gaRouteCount === 0 && routingOrders.length > SKIP_DIRECT_ROUTING_THRESHOLD) {
-        const topOrdersByValue = routingOrders
-          .map(o => ({
-            order: o,
-            // Rough ETH value proxy (18 decimals assumption). Used only for ranking.
-            value: BigNumber.from(o.sellAmount).mul(10000).div(BigNumber.from(10).pow(18))
-          }))
-          .sort((a, b) => (b.value.gt(a.value) ? 1 : -1))
-          .slice(0, TOP_ORDERS_FALLBACK_COUNT)
-          .map(x => x.order);
-
-        ordersToRoute = topOrdersByValue;
-        logger.debug(`GA fallback: routing top ${ordersToRoute.length} orders by value`);
+        ordersToRoute = routingOrders.slice(0, TOP_ORDERS_FALLBACK_COUNT);
+        logger.debug(`GA fallback: routing the ${ordersToRoute.length} easiest orders`);
       } else {
         ordersToRoute = routingOrders.slice(0, this.MAX_ORDERS_TO_ROUTE);
         logger.debug(`Direct routing ${ordersToRoute.length} orders`);
@@ -4335,16 +4326,8 @@ export class CoWAdapter {
       // EMERGENCY FALLBACK: If both GA and direct routing returned 0, try simple 1-hop routing for top orders
       // This ensures we always submit *something* rather than returning empty solutions
       if (gaSplitRoutes.length === 0 && liquiditySettlements.length === 0 && routingOrders.length > 0) {
-        // Prioritize orders by value (sell amount as proxy)
         // NOTE: Use routingOrders (with underlying tokens for aTokens) for market lookup
-        const topOrders = routingOrders
-          .map(o => ({
-            order: o,
-            sellAmount: BigNumber.from(o.sellAmount)
-          }))
-          .sort((a, b) => (b.sellAmount.gt(a.sellAmount) ? 1 : -1))
-          .slice(0, 10) // Top 10 orders by sell amount
-          .map(x => x.order);
+        const topOrders = routingOrders.slice(0, 10);
 
         logger.debug(`Emergency 1-hop fallback for ${topOrders.length} orders`);
 

@@ -1,6 +1,7 @@
 import { expect } from 'chai';
 import { BigNumber, ethers } from 'ethers';
 import { LocalSearchRouter } from '../../src/cow/routing/LocalSearchRouter';
+import { easiestFirst } from '../../src/cow/routing/orderPriority';
 import { BatchMatcher, BatchMatch } from '../../src/cow/BatchMatcher';
 import { CoWAdapter } from '../../src/cow/CoWAdapter';
 import { buildAuctionPoolMatcherIndex, findMatchingAuctionLiquidity } from '../../src/cow/utils/AuctionLiquidityMatcher';
@@ -102,6 +103,22 @@ describe('LocalSearchRouter', () => {
   it('says which tokens each leg trades', async () => {
     const r = (await new LocalSearchRouter().findOptimalRoute(order(A, B, E18, E6), markets()))!;
     for (const l of r.routes) { expect(l.tokens.length).to.equal(l.path.length + 1); expect([l.tokens[0], l.tokens[l.tokens.length - 1]]).to.deep.equal([A, B]); }
+  });
+});
+
+describe('easiestFirst', () => {
+  const rank = (os: ParsedOrder[], gasPrice = '0') => easiestFirst(os, t => REF.get(t), gasPrice).map(o => os.indexOf(o));
+  it('puts the orders with the most room to their limit first, however small', () => {
+    const above = order(A, B, E18.mul(1000), E6.mul(3_300_000)), near = order(A, B, E18.mul(100), E6.mul(300_300)), easy = order(B, A, E6.mul(60), E18.div(100)), buy = order(A, C, E18.mul(2), E18.mul(4500), 'buy');
+    expect(rank([above, near, easy, buy])).to.deep.equal([2, 3, 1, 0]);
+  });
+  it('leaves orders worth less than their gas until last', () => {
+    const dust = order(A, B, E18.div(1_000_000), bn(1)), fair = order(A, B, E18, E6.mul(3000)); expect(rank([fair, dust])).to.deep.equal([1, 0]);
+    expect(rank([dust, fair], '1000000000')).to.deep.equal([1, 0]);
+  });
+  it('takes an unpriced order to be at the market, and keeps the order it was given between equals', () => {
+    const X = '0x' + '9'.repeat(40), easy = order(A, B, E18, E6.mul(2000)), hard = order(A, B, E18, E6.mul(4000));
+    expect(rank([hard, order(X, A, E18, E18), order(A, X, E18, E18), easy])).to.deep.equal([3, 1, 2, 0]);
   });
 });
 
@@ -236,6 +253,17 @@ describe('CoWAdapter with local search and matching (offline)', () => {
     adapter.geneticRouter.findOptimalRoutes = (o: any, m: any, ms: number) => { genetic = ms; return find(o, m, ms); };
     const t = Date.now(); await adapter.solve({ ...auction('1', os, pools), tokens: {} }, 1000);
     expect(genetic).to.be.lessThan(667); expect(Date.now() - t).to.be.lessThan(1000);
+  });
+
+  it('starts with the orders that are easiest to fill, in every search and when loading V3 pools', async function () {
+    this.timeout(30000);
+    const adapter = offline(), hard = Array.from({ length: 160 }, (_, i) => order(A, B, E18.mul(500 + i), E6.mul(4000 * (500 + i)))), easy = [2900, 2500, 2000].map(p => order(B, A, E6.mul(30), E18.mul(30).div(p * 2)));
+    const seen: Record<string, string[]> = { local: [], direct: [] }, given = auction('1', [...hard, ...easy], [cp(1001, E18.mul(1000), E6.mul(3_000_000))]), local = LocalSearchRouter.prototype.findOptimalRoutes;
+    LocalSearchRouter.prototype.findOptimalRoutes = async os => { seen.local = os.map(o => o.uid); return []; };
+    adapter.geneticRouter.findOptimalRoutes = async () => []; adapter.routeOrderViaDirectQuotes = async (o: ParsedOrder) => { seen.direct.push(o.uid); return null; };
+    try { await adapter.solve(given, 5000); } finally { LocalSearchRouter.prototype.findOptimalRoutes = local; }
+    const first = easy.map(o => o.uid); expect(seen.local.slice(0, 3)).to.deep.equal(first); expect(seen.local.length).to.equal(163);
+    expect(seen.direct.slice(0, 3)).to.deep.equal(first); expect(adapter.v3Pairs(given).slice(0, 4)).to.deep.equal([[B, A], [B, A], [B, A], [A, B]]);
   });
 
   it('hands each hop only what the one before guarantees, and tells every router to revert below its promise', async () => {

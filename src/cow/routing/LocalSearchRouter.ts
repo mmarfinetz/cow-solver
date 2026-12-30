@@ -223,16 +223,15 @@ export class LocalSearchRouter {
     return best ? toSplitRoute(order, best, order.buyAmount, max.sub(best.input)) : null;
   }
 
+  /** Routes the orders in the order given until time runs out, which in a full auction is long before the last one. */
   async findOptimalRoutes(orders: ParsedOrder[], markets: MarketsByToken): Promise<GASplitRoute[]> {
     const start = Date.now(), out: GASplitRoute[] = [];
-    const value = (o: ParsedOrder) => o.sellAmount.mul(this.prices.get(o.sellToken) || ZERO);
-    const queue = [...orders].sort((a, b) => { const x = value(a), y = value(b); return y.gt(x) ? 1 : y.lt(x) ? -1 : 0; });
-    for (let i = 0; i < queue.length; i++) {
+    for (let i = 0; i < orders.length; i++) {
       const left = this.config.totalBudgetMs - (Date.now() - start); if (left < 10) break;
       try {
-        const r = await within(left, this.findOptimalRoute(queue[i], markets, Math.min(this.config.timeBudgetMs, left, Math.max(20, left / Math.min(8, queue.length - i)))));
+        const r = await within(left, this.findOptimalRoute(orders[i], markets, Math.min(this.config.timeBudgetMs, left, Math.max(20, left / Math.min(8, orders.length - i)))));
         if (r) out.push(r);
-      } catch (e) { logger.debug(`[Local search] ${queue[i].uid.substring(0, 10)} failed: ${e instanceof Error ? e.message : String(e)}`); }
+      } catch (e) { logger.debug(`[Local search] ${orders[i].uid.substring(0, 10)} failed: ${e instanceof Error ? e.message : String(e)}`); }
     }
     logger.info(`[Local search] Routed ${out.length}/${orders.length} orders in ${Date.now() - start}ms`);
     return out;
