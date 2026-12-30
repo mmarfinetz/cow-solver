@@ -2770,6 +2770,12 @@ export class CoWAdapter {
             return false;
           }
         }
+        // The settlement contract reverts if the prices are worse than the order's limit.
+        const sellPrice = solution.prices[order.sellToken.toLowerCase()], buyPrice = solution.prices[order.buyToken.toLowerCase()];
+        if (sellPrice && buyPrice && BigNumber.from(order.sellAmount).mul(sellPrice).lt(BigNumber.from(order.buyAmount).mul(buyPrice))) {
+          logger.warn(`🚫 Dropping solution ${solution.id}: prices are below the limit of order ${String(trade.order).substring(0, 10)}…`);
+          return false;
+        }
         // A fulfillment can never execute more than the order's sell amount.
         try {
           if (
@@ -2822,12 +2828,38 @@ export class CoWAdapter {
   }
 
   /**
+   * Build solutions from CoWs: two orders that fill each other, with no pool involved.
+   * CoW Protocol drops a match when a rival fills one of its orders better alone, so
+   * each order must gain at least what our own solution for it alone gives. Each order
+   * goes into its best match only.
+   */
+  private buildCoWSolutions(
+    cows: CoincidenceOfWants[], solutions: CoWSolution[], firstId: number, externalPrices: Map<string, BigNumber>
+  ): CoWSolution[] {
+    const alone = new Map<string, BigNumber>(), taken = new Set<string>();
+    for (const { trades, score } of solutions) {
+      if (trades.length === 1 && score && BigNumber.from(score).gt(alone.get(trades[0].order) || 0)) alone.set(trades[0].order, BigNumber.from(score));
+    }
+    const gain = (order: ParsedOrder, surplus: BigNumber) => surplus.mul(this.resolveBuyTokenPrice(externalPrices, order.buyToken, 'cow-match') || 0).div(this.PRECISION);
+    return cows
+      .filter(c => gain(c.sellOrder, c.sellOrderSurplus).gte(alone.get(c.sellOrder.uid) || 0) && gain(c.buyOrder, c.buyOrderSurplus).gte(alone.get(c.buyOrder.uid) || 0))
+      .map((cow, i) => ({ cow, solution: this.buildCoWSolution(cow, firstId + i, externalPrices) }))
+      .sort((a, b) => (BigNumber.from(b.solution.score).gt(BigNumber.from(a.solution.score)) ? 1 : -1))
+      .filter(({ cow }) => {
+        const uids = [cow.sellOrder.uid, cow.buyOrder.uid];
+        if (uids.some(u => taken.has(u))) return false;
+        uids.forEach(u => taken.add(u));
+        return true;
+      })
+      .map(x => x.solution);
+  }
+
+  /**
    * Build CoW solution from a Coincidence of Wants
    */
   private buildCoWSolution(
     cow: CoincidenceOfWants,
     solutionId: number,
-    gasPrice: BigNumber,
     externalPrices: Map<string, BigNumber>
   ): CoWSolution {
     // Gas is optional - CoW Protocol handles gas estimation
@@ -2839,67 +2871,24 @@ export class CoWAdapter {
       // gas is optional - CoW Protocol will estimate
     };
 
-    // Set uniform clearing prices
-    // CoW settlement: executedBuyAmount = executedSellAmount * prices[sellToken] / prices[buyToken]
-    // cow.clearingPrice = exchange rate (outputB / inputA) * PRECISION
-    // We need: prices[sell] / prices[buy] = clearingPrice / PRECISION
-    // So: prices[buy] = PRECISION^2 / clearingPrice
-    solution.prices[cow.sellOrder.sellToken] = this.PRECISION.toString();
-    solution.prices[cow.sellOrder.buyToken] = this.PRECISION.mul(this.PRECISION).div(cow.clearingPrice).toString();
+    // Each token is priced at the amount of the other one, so the trades balance exactly:
+    // executedBuyAmount = executedSellAmount * prices[sellToken] / prices[buyToken]
+    const { sellOrder, buyOrder, matchedAmount, paidAmount } = cow;
+    solution.prices[sellOrder.sellToken] = paidAmount.toString();
+    solution.prices[sellOrder.buyToken] = matchedAmount.toString();
 
-    // Add trades for both matched orders
-    // sellOrder: executedAmount = sell amount of A
-    solution.trades.push({
-      kind: 'fulfillment',
-      order: cow.sellOrder.uid,
-      executedAmount: cow.matchedAmount.toString()
-    });
-
-    // buyOrder: executedAmount depends on order kind
-    // For sell orders: amount of B sold = matchedAmount * clearingPrice / PRECISION
-    // For buy orders: amount of A bought = matchedAmount
-    const buyOrderExecutedAmount = cow.buyOrder.kind === 'buy'
-      ? cow.matchedAmount.toString()
-      : cow.matchedAmount.mul(cow.clearingPrice).div(this.PRECISION).toString();
-
-    solution.trades.push({
-      kind: 'fulfillment',
-      order: cow.buyOrder.uid,
-      executedAmount: buyOrderExecutedAmount
-    });
-
-    // CRITICAL FIX: CoW solutions with clearing prices MUST have DEX interactions
-    // CoW Protocol requires that solutions with uniform clearing prices provide
-    // the DEX routing needed to execute trades at those prices
-    // Pure internal matching without interactions is only valid for perfectly balanced trades
-
-    // Calculate score according to CoW Protocol spec (CIP-65)
-    // Score = sum of (user_surplus + protocol_fees) * external_price
-    // For buy orders: multiply by limit_price as per CIP-65
-    // IMPORTANT: Gas is NOT part of score formula - CoW Protocol handles gas separately
-    const buyTokenPrice = this.resolveBuyTokenPrice(externalPrices, cow.sellOrder.buyToken, 'cow-match');
-    if (!buyTokenPrice) {
-      solution.score = '0';
-      return solution;
+    // A trade executes an amount of the sell token for a sell order, of the buy token for a buy order.
+    let score = BigNumber.from(0);
+    for (const [order, sold, bought, surplus] of [
+      [sellOrder, matchedAmount, paidAmount, cow.sellOrderSurplus],
+      [buyOrder, paidAmount, matchedAmount, cow.buyOrderSurplus],
+    ] as const) {
+      solution.trades.push({ kind: 'fulfillment', order: order.uid, executedAmount: (order.kind === 'sell' ? sold : bought).toString() });
+      // Score = surplus valued in the native token. CoW Protocol handles gas separately.
+      const price = this.resolveBuyTokenPrice(externalPrices, order.buyToken, 'cow-match');
+      if (price) score = score.add(surplus.mul(price).div(this.PRECISION));
     }
-
-    // For sell order: surplus is in buy token, Score = surplus * p(buyToken)
-    const sellOrderScore = cow.sellOrderSurplus
-      .mul(buyTokenPrice)
-      .div(this.PRECISION);
-
-    // For buy order: surplus is in sell token, Score = surplus * p(buyToken) * limitPrice (CIP-65)
-    // The limitPrice scaling ensures buy orders are comparable to sell orders in the same batch
-    const buyOrderScore = cow.buyOrderSurplus
-      .mul(buyTokenPrice)
-      .mul(cow.buyOrder.limitPrice)
-      .div(this.PRECISION)
-      .div(this.PRECISION);
-
-    // Score = total surplus value (gas is handled separately by CoW Protocol)
-    solution.score = sellOrderScore
-      .add(buyOrderScore)
-      .toString();
+    solution.score = score.toString();
 
     return solution;
   }
@@ -4031,15 +4020,15 @@ export class CoWAdapter {
       // Parse orders
       const parsedOrders = await this.settlementEngine.parseOrders(auction.orders);
 
-      // First, find CoWs (internal matching)
-      const cows = this.settlementEngine.findCoincidenceOfWants(parsedOrders);
-      logger.debug(`Parsed ${parsedOrders.length} orders, found ${cows.length} CoW matches`);
-
       const referencePrices = new Map<string, BigNumber>();
       for (const [token, info] of Object.entries(auction.tokens || {})) {
         try { if (info.referencePrice) referencePrices.set(token.toLowerCase(), BigNumber.from(info.referencePrice)); } catch { /* unpriced */ }
       }
       localRouter.setGasContext(BigNumber.from(auction.effectiveGasPrice || '0'), referencePrices);
+
+      // First, find CoWs (internal matching)
+      const cows = this.settlementEngine.findCoincidenceOfWants(parsedOrders, referencePrices);
+      logger.debug(`Parsed ${parsedOrders.length} orders, found ${cows.length} CoW matches`);
 
       // Then, find liquidity routes for remaining orders using ORDER SETTLEMENT ENGINE
       // Matched orders stay in: a match is one candidate solution, and a partial
@@ -4419,42 +4408,6 @@ export class CoWAdapter {
       let solutions: CoWSolution[] = [];
       let solutionId = 0;
 
-      // Build solutions from CoWs
-      // CoW matches are order-to-order matches with uniform clearing prices
-      // They DON'T need DEX routing - they are pure order matching
-      // CRITICAL FIX: Build solutions for ALL CoW matches, not just perfectly balanced ones
-      // CoW Protocol can handle partial fills and imbalanced matches
-      let cowSolutionsBuilt = 0;
-      const MAX_COW_SOLUTIONS = 20;  // Limit to prevent huge response payloads
-
-      for (const cow of cows) {
-        // Cap the number of CoW solutions to avoid huge responses
-        if (cowSolutionsBuilt >= MAX_COW_SOLUTIONS) {
-          break;
-        }
-
-        try {
-          // CRITICAL FIX: Build pure CoW solutions for ALL matches
-          // CoW Protocol handles partial fills natively - we don't need DEX routing
-          // The matched amount represents the overlap that can be directly settled
-          const solution = this.buildCoWSolution(cow, solutionId++, gasPrice, externalPrices);
-          solutions.push(solution);
-          cowSolutionsBuilt++;
-
-          // Log solution details at debug level
-          if (cowSolutionsBuilt <= 3) {
-            logger.debug(`Built CoW solution ${solution.id} for orders ${cow.sellOrder.uid.substring(0, 10)}...${cow.buyOrder.uid.substring(0, 10)}`);
-          }
-        } catch (error) {
-          logger.debug(`Failed to build solution for CoW match: ${error instanceof Error ? error.message : String(error)}`);
-          // Continue building other solutions
-        }
-      }
-
-      if (cowSolutionsBuilt > 0) {
-        logger.debug(`Built ${cowSolutionsBuilt} CoW solutions from ${cows.length} matches`);
-      }
-
       for (const match of batchMatches) {
         const solution = await this.buildBatchSolution(match, solutionId++, externalPrices, auctionLiquidityIndex);
         if (solution) solutions.push(solution);
@@ -4537,6 +4490,8 @@ export class CoWAdapter {
           }
         }
       }
+
+      solutions.push(...this.buildCoWSolutions(cows, solutions, solutionId, externalPrices));
 
       // Step 5-pre: Drop solutions that would revert / underdeliver (deadline-safe
       // subset of a full on-chain settlement simulation; see filterInvalidSolutions).

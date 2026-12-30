@@ -14,6 +14,7 @@
 
 import { ethers, BigNumber } from 'ethers';
 import logger from '../../utils/logger';
+import { camelotState, isCamelotReserves, STABLE_SWAP_CALL } from './camelot';
 
 // Multicall3 address (same on all chains)
 const MULTICALL3_ADDRESS = '0xcA11bde05977b3631167028862bE2a173976CA11';
@@ -23,6 +24,8 @@ export interface CachedReserve {
   reserve1: BigNumber;
   token0: string;
   token1: string;
+  /** Camelot only: fee for selling token0 and for selling token1, out of 100000. */
+  fees?: [number, number];
   timestamp: number;
 }
 
@@ -267,7 +270,7 @@ export class ReservePreloader {
    * Fetch reserves for a batch of pools with retry logic
    */
   private async fetchBatch(poolAddresses: string[], retryCount = 0): Promise<number> {
-    // Build multicall: getReserves + token0 + token1 for each pool
+    // Build multicall: getReserves + token0 + token1 + stableSwap (only Camelot has it) for each pool
     const calls = poolAddresses.flatMap(addr => [
       {
         target: addr,
@@ -283,6 +286,11 @@ export class ReservePreloader {
         target: addr,
         allowFailure: true,
         callData: '0xd21220a7' // token1()
+      },
+      {
+        target: addr,
+        allowFailure: true,
+        callData: STABLE_SWAP_CALL
       }
     ]);
 
@@ -297,15 +305,24 @@ export class ReservePreloader {
 
       let successCount = 0;
 
-      // Process results (3 per pool)
+      // Process results (4 per pool)
       for (let i = 0; i < poolAddresses.length; i++) {
         const poolAddress = poolAddresses[i].toLowerCase();
-        const reserveResult = results[i * 3];
-        const token0Result = results[i * 3 + 1];
-        const token1Result = results[i * 3 + 2];
+        const reserveResult = results[i * 4];
+        const token0Result = results[i * 4 + 1];
+        const token1Result = results[i * 4 + 2];
+        const stableSwapResult = results[i * 4 + 3];
 
         if (reserveResult?.success && token0Result?.success && token1Result?.success) {
           try {
+            // Without reserves here a pool is left out of routing, which is what a stable pool needs.
+            const camelot = isCamelotReserves(reserveResult.returnData);
+            const state = camelot && stableSwapResult?.success ? camelotState(reserveResult.returnData, stableSwapResult.returnData) : null;
+            if (camelot && !state) {
+              this.reserveCache.delete(poolAddress);
+              continue;
+            }
+
             const reserves = ethers.utils.defaultAbiCoder.decode(
               ['uint112', 'uint112', 'uint32'],
               reserveResult.returnData
@@ -324,6 +341,7 @@ export class ReservePreloader {
               reserve1: BigNumber.from(reserves[1]),
               token0: token0.toLowerCase(),
               token1: token1.toLowerCase(),
+              fees: state?.fees,
               timestamp: Date.now()
             });
 
