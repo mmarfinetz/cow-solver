@@ -4,6 +4,7 @@ import { MarketsByToken } from '../../types';
 import { ParsedOrder } from '../OrderSettlementEngine';
 import { GASplitRoute } from './GeneticCoWRouter';
 import { expireAfter, within } from '../utils/within';
+import { promised } from './swapMargin';
 import logger from '../../utils/logger';
 
 const ZERO = BigNumber.from(0);
@@ -11,7 +12,7 @@ const ONE_ETHER = BigNumber.from(10).pow(18);
 
 export interface RouteCandidate { path: EthMarket[]; tokens: string[] }
 export interface RouteLeg extends RouteCandidate { input: BigNumber; output: BigNumber }
-export interface RoutedPlan { legs: RouteLeg[]; input: BigNumber; output: BigNumber; gas: number; evaluations: number }
+export interface RoutedPlan { legs: RouteLeg[]; input: BigNumber; output: BigNumber; gas: number; evaluations: number; marginBps?: number }
 
 export interface LocalSearchConfig {
   timeBudgetMs: number;      // per order
@@ -19,6 +20,8 @@ export interface LocalSearchConfig {
   maxLegs: number;
   maxCandidates: number;
   gasPerSwap: number;
+  /** Held back from the quote of every pool the auction did not list. Outputs are after this margin. */
+  marginBps: number;
   /** Called about every 5 ms of searching, so background work can let other tasks run. It may throw to abandon the search. */
   yieldNow?: () => Promise<void>;
 }
@@ -26,7 +29,7 @@ export interface LocalSearchConfig {
 const YIELD_EVERY_MS = 5;
 const INVALID = BigNumber.from(2).pow(255).mul(-1); // worse than any real net output
 
-const DEFAULTS: LocalSearchConfig = { timeBudgetMs: 200, totalBudgetMs: 800, maxLegs: 5, maxCandidates: 16, gasPerSwap: 150000 };
+const DEFAULTS: LocalSearchConfig = { timeBudgetMs: 200, totalBudgetMs: 800, maxLegs: 5, maxCandidates: 16, gasPerSwap: 150000, marginBps: 0 };
 
 /**
  * Deterministic split router: greedy water-filling, then local search that
@@ -78,6 +81,7 @@ export class LocalSearchRouter {
       let y: BigNumber | null = ZERO;
       try { y = await Promise.race([m.getTokensOut(canonical(m, i), canonical(m, o), x), expired]); } catch { /* unusable pool */ }
       if (!y) return ZERO;
+      y = promised(m, y, this.config.marginBps);
       cache.set(key, y);
       return y;
     };
@@ -147,36 +151,42 @@ export class LocalSearchRouter {
     for (let i = 0; i < cands.length; i++) if (best[i].gt(0)) legs.push({ ...cands[i], input: best[i], output: await quote(cands[i], best[i]) });
     if (legs.length === 0 || legs.some(l => l.output.lte(0))) return null;
     const output = legs.reduce((a, l) => a.add(l.output), ZERO);
-    return { legs, input: amount, output, gas: legs.reduce((a, l) => a + l.path.length, 0) * this.config.gasPerSwap, evaluations };
+    return { legs, input: amount, output, gas: legs.reduce((a, l) => a + l.path.length, 0) * this.config.gasPerSwap, evaluations, marginBps: this.config.marginBps };
   }
 
   /** Direct pools, then two hops, then three hops only when nothing shorter connects the pair. */
   private async candidates(sell: string, buy: string, amount: BigNumber, markets: MarketsByToken, exclude: Set<string>,
     quoteHop: (m: EthMarket, i: string, o: string, x: BigNumber) => Promise<BigNumber>): Promise<RouteCandidate[]> {
-    const at = (t: string) => (markets[t] || []).filter(m => usable(m) && !exclude.has(m.marketAddress.toLowerCase()));
-    const has = (m: EthMarket, t: string) => m.tokens.some(x => x.toLowerCase() === t);
-    const others = (m: EthMarket, t: string) => m.tokens.map(x => x.toLowerCase()).filter(x => x !== t);
+    const graph = poolGraph(markets), around = (t: string) => graph.get(t) || new Map<string, EthMarket[]>();
+    const between = (a: string, b: string) => (graph.get(a)?.get(b) || []).filter(m => !exclude.has(m.marketAddress.toLowerCase()));
     const top = async (i: string, o: string, x: BigNumber, n: number) => {
-      const seen = new Set<string>();
-      const pools = at(i).filter(m => { const a = m.marketAddress.toLowerCase(); if (!has(m, o) || seen.has(a)) return false; seen.add(a); return true; });
-      const q = (await Promise.all(pools.map(async m => ({ m, y: await quoteHop(m, i, o, x) })))).filter(e => e.y.gt(0));
+      const q = (await Promise.all(between(i, o).map(async m => ({ m, y: await quoteHop(m, i, o, x) })))).filter(e => e.y.gt(0));
       return q.sort((a, b) => (b.y.gt(a.y) ? 1 : b.y.lt(a.y) ? -1 : 0)).slice(0, n);
     };
     const found: { c: RouteCandidate; full: BigNumber }[] = [];
     for (const { m, y } of await top(sell, buy, amount, 10)) found.push({ c: { path: [m], tokens: [sell, buy] }, full: y });
 
+    // Tokens with a pool on both sides, those with the most pools first.
     const mids = (from: string, to: string) => {
-      const count = new Map<string, number>();
-      for (const m of at(from)) for (const t of others(m, from)) if (t !== to) count.set(t, (count.get(t) || 0) + 1);
-      return [...count].filter(([t]) => at(t).some(m => has(m, to))).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([t]) => t);
+      const a = around(from), b = around(to), count: [string, number][] = [];
+      for (const t of (a.size <= b.size ? a : b).keys()) {
+        if (t === from || t === to || !a.has(t) || !b.has(t)) continue;
+        const x = between(from, t).length, y = between(t, to).length;
+        if (x > 0 && y > 0) count.push([t, x + y]);
+      }
+      return count.sort((x, y) => y[1] - x[1]).slice(0, 10).map(([t]) => t);
     };
     for (const mid of mids(sell, buy)) for (const a of await top(sell, mid, amount, 2)) for (const b of await top(mid, buy, a.y, 2))
       if (!sameAddr(a.m, b.m)) found.push({ c: { path: [a.m, b.m], tokens: [sell, mid, buy] }, full: b.y });
 
     if (found.length === 0) {
-      const firsts = new Set<string>(); for (const m of at(sell)) others(m, sell).forEach(t => firsts.add(t));
-      for (const m1 of [...firsts].slice(0, 8)) for (const m2 of mids(m1, buy).slice(0, 6)) {
-        if (m2 === sell) continue;
+      // Start from the token with fewer neighbours: a hub has thousands, and only a few of them lead anywhere.
+      const near = (t: string) => [...around(t)].sort((x, y) => y[1].length - x[1].length).slice(0, 8).map(([n]) => n);
+      const pairs = around(sell).size <= around(buy).size
+        ? near(sell).flatMap(m1 => mids(m1, buy).slice(0, 6).map(m2 => [m1, m2]))
+        : near(buy).flatMap(m2 => mids(sell, m2).slice(0, 6).map(m1 => [m1, m2]));
+      for (const [m1, m2] of pairs) {
+        if (m2 === sell || m1 === buy) continue;
         const [a] = await top(sell, m1, amount, 1); if (!a) continue;
         const [b] = await top(m1, m2, a.y, 1); if (!b) continue;
         const [c] = await top(m2, buy, b.y, 1); if (!c || sameAddr(a.m, b.m) || sameAddr(b.m, c.m) || sameAddr(a.m, c.m)) continue;
@@ -229,6 +239,35 @@ export class LocalSearchRouter {
   }
 }
 
+/**
+ * Every pool under each pair of its tokens. A map of markets may list a pool under one token only:
+ * the pool index keeps 20 per token, which leaves out nearly all of WETH's.
+ */
+type PoolGraph = Map<string, Map<string, EthMarket[]>>;
+const graphs = new WeakMap<MarketsByToken, PoolGraph>();
+
+/** Built once per map of markets, so a map must not change after it was first routed over. */
+function poolGraph(markets: MarketsByToken): PoolGraph {
+  const known = graphs.get(markets); if (known) return known;
+  const pools = new Map<string, EthMarket>();
+  for (const list of Object.values(markets)) for (const m of list || []) {
+    if (!usable(m)) continue;
+    const a = m.marketAddress.toLowerCase(), had = pools.get(a);
+    // Of two copies, the one from the auction can be settled without a router.
+    if (!had || (had.auctionLiquidityIndex === undefined && m.auctionLiquidityIndex !== undefined)) pools.set(a, m);
+  }
+  const graph: PoolGraph = new Map();
+  for (const m of pools.values()) {
+    const ts = [...new Set(m.tokens.map(t => t.toLowerCase()))];
+    for (const a of ts) for (const b of ts) if (a !== b) {
+      let row = graph.get(a); if (!row) graph.set(a, row = new Map());
+      const cell = row.get(b); if (cell) cell.push(m); else row.set(b, [m]);
+    }
+  }
+  graphs.set(markets, graph);
+  return graph;
+}
+
 function sameAddr(a: EthMarket, b: EthMarket) { return a.marketAddress.toLowerCase() === b.marketAddress.toLowerCase(); }
 function canonical(m: EthMarket, t: string) { return m.tokens.find(x => x.toLowerCase() === t) || t; }
 /** Runtime-discovered V3 markets return amountIn as a stand-in for a quote, so they cannot be searched locally. */
@@ -241,7 +280,7 @@ export async function scalePlan(plan: RoutedPlan, input: BigNumber): Promise<Rou
   for (let i = 0; i < plan.legs.length; i++) {
     const l = plan.legs[i], x = i === plan.legs.length - 1 ? left : l.input.mul(input).div(plan.input);
     left = left.sub(x); let y = x;
-    for (let h = 0; h < l.path.length && y.gt(0); h++) y = await l.path[h].getTokensOut(canonical(l.path[h], l.tokens[h]), canonical(l.path[h], l.tokens[h + 1]), y);
+    for (let h = 0; h < l.path.length && y.gt(0); h++) y = promised(l.path[h], await l.path[h].getTokensOut(canonical(l.path[h], l.tokens[h]), canonical(l.path[h], l.tokens[h + 1]), y), plan.marginBps || 0);
     if (x.gt(0)) { if (y.lte(0)) return null; legs.push({ ...l, input: x, output: y }); output = output.add(y); }
   }
   return legs.length ? { ...plan, legs, input, output } : null;

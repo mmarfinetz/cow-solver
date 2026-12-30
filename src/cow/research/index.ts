@@ -16,6 +16,7 @@
 export {
   OrderflowRecorder,
   orderflowRecorder,
+  isOutcome,
   OrderRecord,
   LiquidityRecord,
   AuctionSummary,

@@ -277,7 +277,7 @@ export const DEX_INFO: { [key: string]: DEXInfo } = {
   '0xaE4EC9901c3076D0DdBe76A520F9E90a6227aCB7': {
     name: 'Trader Joe V1 (Arbitrum)',
     factory: '0xaE4EC9901c3076D0DdBe76A520F9E90a6227aCB7',
-    router: '0x60aE616a2155Ee3d9A68541Ba4544862310933d4',
+    router: '0xbeE5c10Cf6E4F68f831E11C1D9E59B43560B3642',
     fee: 300,
     type: 'uniswap-v2',
     compatible: true

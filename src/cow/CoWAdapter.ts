@@ -22,7 +22,6 @@ import {
 import { OracleManager } from './oracles/OracleManager';
 import { COW_SOLVER_THRESHOLDS } from '../config/cow-thresholds';
 import { EthMarket } from '../EthMarket';
-import { BalancerV2Pool, BalancerPoolType } from '../markets/BalancerV2Pool';
 import { CurvePool } from '../markets/CurvePool';
 import { KyberDMMPool } from '../markets/KyberDMMPool';
 import { DODOV2Pool } from '../markets/DODOV2Pool';
@@ -53,6 +52,8 @@ import { setLiveQuoteProvider } from './pools/PoolIndexLoader';
 import { getReservePreloader } from './pools/ReservePreloader';
 import { getV3PoolCache } from './pools/v3/V3PoolCache';
 import { marketFromAuction } from './pools/v3/V3PoolReader';
+import { AuctionWeightedPool } from './pools/AuctionWeightedPool';
+import { promised, swapMarginBps } from './routing/swapMargin';
 import { SyntheticHubBridgeFinder } from './pools/SyntheticHubBridgeFinder';
 
 export class CoWAdapter {
@@ -62,8 +63,7 @@ export class CoWAdapter {
   private oracleManager: OracleManager;
   private gasEstimator: GasEstimator;
   private geneticRouter: GeneticCoWRouter;
-  private localRouter = new LocalSearchRouter();
-  private batchMatcher = new BatchMatcher(this.localRouter);
+  private readonly marginBps = swapMarginBps();
   private splitRoutingGA: CoWSplitRoutingGA;
   private protocolAdapter: ProtocolAdapter;
 
@@ -158,7 +158,8 @@ export class CoWAdapter {
         populationSize: 16,        // RESTORED: 16 individuals - find routes!
         maxGenerations: 10,        // RESTORED: 10 generations - evolve properly!
         maxSplitPaths: 2,          // Keep at 2
-        fallbackOnFailure: true    // Fall back to deterministic if GA fails
+        fallbackOnFailure: true,   // Fall back to deterministic if GA fails
+        marginBps: this.marginBps
       },
       provider,  // Pass provider for parallel processing with Multicall3
       this.networkName  // Network name for quoter addresses (was hardcoded to 'mainnet')
@@ -765,11 +766,11 @@ export class CoWAdapter {
     return { marketsByToken: relevantMarkets, auctionMarkets, orders, auctionLiquidityIndex };
   }
 
-  /** Tokens to have V3 pools ready for, largest orders first. Aave tokens are routed as the token they wrap. */
-  private v3Tokens(auction: CoWAuction): string[] {
+  /** The sell and buy token of each order, to have V3 pools ready for, largest orders first. Aave tokens are routed as the token they wrap. */
+  private v3Pairs(auction: CoWAuction): [string, string][] {
     const value = (o: any) => { try { return Number(o.sellAmount) * Number(auction.tokens?.[o.sellToken]?.referencePrice || 0); } catch { return 0; } };
     return [...(auction.orders || [])].sort((a, b) => value(b) - value(a))
-      .flatMap(o => [detectAToken(o.sellToken, this.networkName).underlyingToken || o.sellToken, o.buyToken]);
+      .map((o): [string, string] => [detectAToken(o.sellToken, this.networkName).underlyingToken || o.sellToken, o.buyToken]);
   }
 
   /** Cached markets plus the auction's pools, which come first and replace cached copies of the same pool. */
@@ -1715,7 +1716,7 @@ export class CoWAdapter {
     PancakeSwapV2: '0x8cFe327CEc66d1C090Dd72bd0FF11d690C33a2Eb',
     UniswapV2: '0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24',
     Zyberswap: '0x16e71B13fE6079B4312063F7E81F76d165Ad32Ad',
-    TraderJoeV1: '0x60aE616a2155Ee3d9A68541Ba4544862310933d4',
+    TraderJoeV1: '0xbeE5c10Cf6E4F68f831E11C1D9E59B43560B3642',
     TraderJoeLB: '0xb4315e873dBcf96Ffd0acd8EA43f689D8c20fB30',
   };
 
@@ -2284,7 +2285,7 @@ export class CoWAdapter {
     validQuotes.sort((a, b) => b.amountOut.sub(a.amountOut).isNegative() ? -1 : 1);
 
     // Run GA split optimization
-    const gaResult = await this.splitRoutingGA.optimize(validQuotes, sellAmount);
+    const gaResult = await this.splitRoutingGA.fork().optimize(validQuotes, sellAmount);
 
     let outputAmount: BigNumber;
     let estimatedGas: BigNumber;
@@ -2400,16 +2401,16 @@ export class CoWAdapter {
       if (v3) {
         market = v3; // came with its ticks, so it quotes exactly
       }
+      // Balancer Weighted Pools. Before the next check, which 'weightedproduct' would match too.
+      else if (poolKind === 'weightedproduct' || poolKind === 'balancerv2' || poolKind === 'weighted') {
+        market = await this.createBalancerMarket(pool);
+      }
       else if (poolKind.includes('constant') ||
           poolKind.includes('product') ||
           poolKind.includes('uniswap') ||
           poolKind === 'amm' ||
           poolKind === 'dex') {
         market = await this.createUniswapV2Market(pool);
-      }
-      // Balancer Weighted Pools
-      else if (poolKind === 'weightedproduct' || poolKind === 'balancerv2' || poolKind === 'weighted') {
-        market = await this.createBalancerMarket(pool);
       }
       // Curve Stable Pools
       else if (poolKind === 'stable' || poolKind === 'curve') {
@@ -2625,22 +2626,12 @@ export class CoWAdapter {
       return null;
     }
 
-    // Determine pool type - default to WEIGHTED
-    const poolType = pool.kind === 'Stable' || pool.kind === 'StablePhantom'
-      ? BalancerPoolType.STABLE
-      : BalancerPoolType.WEIGHTED;
+    const weights = pool.weights.map(Number), fee = Number(pool.fee ?? NaN);
+    if (weights.some(w => !(w > 0)) || !(fee >= 0 && fee < 1)) {
+      return null;
+    }
 
-    const poolId = pool.address || ethers.utils.hexZeroPad('0x00', 32);
-
-    const market = new BalancerV2Pool(
-      pool.address || pool.router,
-      poolId,
-      pool.tokens,
-      this.provider,
-      poolType
-    );
-
-    await market.setReservesViaOrderedBalances(reserves);
+    const market = new AuctionWeightedPool(pool.address || pool.router, pool.tokens, reserves, weights, fee);
 
     // Pass through auction liquidity index for CoW interaction emission
     market.auctionLiquidityIndex = pool.auctionLiquidityIndex;
@@ -2995,7 +2986,7 @@ export class CoWAdapter {
    * @param tokenIn Input token address
    * @param tokenOut Output token address
    * @param inputAmount Amount of input tokens
-   * @param outputAmount Expected output amount (for slippage calculation)
+   * @param outputAmount Output the rest of the solution counts on. The swap reverts if it pays less.
    * @returns CoWCustomInteractionWire or null if encoding fails
    */
   private async buildCustomInteraction(
@@ -3024,9 +3015,6 @@ export class CoWAdapter {
         return null;
       }
 
-      // Calculate minOutput with 0.5% slippage tolerance
-      const minOutput = outputAmount.mul(9950).div(10000);
-
       // Get token indices for Curve pools
       const tokenIndexIn = market.tokens.findIndex(
         (t) => t.toLowerCase() === tokenIn.toLowerCase()
@@ -3044,7 +3032,7 @@ export class CoWAdapter {
         tokenIn,
         tokenOut,
         amountIn: inputAmount,
-        minAmountOut: minOutput,
+        minAmountOut: outputAmount,
         recipient: CoWAdapter.COW_SETTLEMENT_ADDRESS,
         metadata: {
           router: routerAddress,
@@ -3091,7 +3079,9 @@ export class CoWAdapter {
    * Compute per-hop amounts for a route and build interactions.
    * For multi-hop routes (A -> B -> C), computes intermediate amounts:
    * - Hop 1: A -> B, input = totalInput, output = market1.getTokensOut(A, B, input)
-   * - Hop 2: B -> C, input = hop1Output, output = market2.getTokensOut(B, C, hop1Input)
+   * - Hop 2: B -> C, input = hop1Output, output = market2.getTokensOut(B, C, hop1Output)
+   *
+   * Outputs are after the swap margin, so each hop spends only what the one before is sure to pay.
    *
    * Interaction strategy (hybrid approach):
    * 1. If market has auctionLiquidityIndex -> use kind: 'liquidity' interaction
@@ -3133,7 +3123,7 @@ export class CoWAdapter {
       // Compute output amount for this hop
       let hopOutput: BigNumber;
       try {
-        hopOutput = await market.getTokensOut(tokenIn, tokenOut, currentInput);
+        hopOutput = promised(market, await market.getTokensOut(tokenIn, tokenOut, currentInput), this.marginBps);
       } catch {
         // If we can't compute output, skip this hop
         currentInput = BigNumber.from(0);
@@ -3535,6 +3525,7 @@ export class CoWAdapter {
     // Each split has its own path[] of markets and inputAmount
     // Use effective sell token (underlying) for routing if aToken was unwrapped
     const usedLiquidity = new Set<number>();
+    let delivered = BigNumber.from(0), surplus = splitRoute.surplus;
     for (const route of splitRoute.routes) {
       const interactions = await this.computeRouteInteractions(route.path, route.tokens, route.inputAmount, liquidityIndex);
       const ids = interactions.flatMap(i => (i.kind === 'liquidity' ? [Number(i.id)] : []));
@@ -3547,6 +3538,20 @@ export class CoWAdapter {
       }
       ids.forEach(id => usedLiquidity.add(id));
       solution.interactions.push(...interactions);
+      const last = interactions[interactions.length - 1];
+      delivered = delivered.add(last.kind === 'liquidity' ? last.outputAmount : last.outputs[0].amount);
+    }
+
+    // Reserves can refresh between routing and here. Promise only what these swaps still pay.
+    if (delivered.lt(splitRoute.totalOutput)) {
+      if (order.kind !== 'sell' || delivered.lt(order.minBuyAmountAfterFee)) {
+        logger.debug(`Split route for ${order.uid.substring(0, 10)} no longer pays enough`);
+        solution.interactions = [];
+        return solution;
+      }
+      solution.prices[effectiveSellToken] = delivered.toString();
+      if (detection.isAToken) solution.prices[order.sellToken] = delivered.toString();
+      surplus = delivered.sub(order.minBuyAmountAfterFee);
     }
 
     // Calculate score according to CoW Protocol spec
@@ -3558,7 +3563,7 @@ export class CoWAdapter {
       score = BigNumber.from(0);
     } else if (order.kind === 'sell') {
       // Surplus is already in buy token
-      score = splitRoute.surplus.mul(buyTokenPrice).div(this.PRECISION);
+      score = surplus.mul(buyTokenPrice).div(this.PRECISION);
     } else {
       // For buy orders, multiply by limit price
       score = splitRoute.surplus
@@ -4002,20 +4007,25 @@ export class CoWAdapter {
 
       // Set the dynamic time budget on the genetic router
       this.geneticRouter.setTimeBudget(gaBudgetMs);
-      this.localRouter.setTimeBudget(gaBudgetMs);
+      // Auctions can overlap, so prices and budgets must not live on the adapter.
+      const localRouter = new LocalSearchRouter({ marginBps: this.marginBps });
       this.splitRoutingGA.setTimeBudget(gaBudgetMs);
 
       // Bring V3 pools for this auction's tokens up to date while the rest of the auction is parsed.
       const v3Cache = this.networkName === 'arbitrum-one' ? getV3PoolCache() : null;
-      const v3Ready = v3Cache?.prepare(this.v3Tokens(auction), Math.min(500, globalDeadlineMs * 0.2));
+      const v3Ready = v3Cache?.prepare(this.v3Pairs(auction), Math.min(500, globalDeadlineMs * 0.2));
 
       // Step 1: Convert CoW liquidity format to our internal market format
-      const { marketsByToken, auctionMarkets, auctionLiquidityIndex } = await this.parseAuction(auction, discoveryTimeoutMs);
+      const { marketsByToken: parsedMarkets, auctionMarkets: listedMarkets, auctionLiquidityIndex } = await this.parseAuction(auction, discoveryTimeoutMs);
 
-      if (Object.keys(marketsByToken).length === 0) {
+      if (Object.keys(parsedMarkets).length === 0) {
         logger.warn('No valid markets parsed from auction');
         return { solutions: [] };
       }
+
+      // An auction may list a V3 pool without its ticks, which leaves only a rough estimate. Use the live quotes where we have them.
+      await v3Ready;
+      const marketsByToken = v3Cache?.requote(parsedMarkets) || parsedMarkets, auctionMarkets = v3Cache?.requote(listedMarkets) || listedMarkets;
 
       // Step 2: Settlement with ADVANCED ROUTING
       // Parse orders
@@ -4034,12 +4044,12 @@ export class CoWAdapter {
       for (const [token, info] of Object.entries(auction.tokens || {})) {
         try { if (info.referencePrice) referencePrices.set(token.toLowerCase(), BigNumber.from(info.referencePrice)); } catch { /* unpriced */ }
       }
-      this.localRouter.setGasContext(BigNumber.from(auction.effectiveGasPrice || '0'), referencePrices);
+      localRouter.setGasContext(BigNumber.from(auction.effectiveGasPrice || '0'), referencePrices);
 
       // Match orders in pairs and rings, routing the remainder through auction pools.
       let batchMatches: BatchMatch[] = [];
       try {
-        batchMatches = await this.batchMatcher.findMatches(parsedOrders, auctionMarkets, referencePrices, Math.min(400, routingTimeLeft() * 0.25));
+        batchMatches = await new BatchMatcher(localRouter).findMatches(parsedOrders, auctionMarkets, referencePrices, Math.min(400, routingTimeLeft() * 0.25));
       } catch (error) {
         logger.warn('Batch matching failed', { error: error instanceof Error ? error.message : String(error) });
       }
@@ -4083,10 +4093,7 @@ export class CoWAdapter {
           marketsForGA = preloader.filterToCachedPools(this.cachedMarketsByToken);
           logger.info(`🔧 GA using ${preloader.getCachedPoolCount()} cached pools (filtered from ${Object.values(this.cachedMarketsByToken).flat().length} total)`);
         }
-        if (v3Cache) {
-          await v3Ready;
-          marketsForGA = v3Cache.mergeInto(marketsForGA);
-        }
+        if (v3Cache) marketsForGA = v3Cache.mergeInto(marketsForGA);
         marketsForGA = this.withAuctionPools(marketsForGA, auctionMarkets);
 
         // Use routingOrders (with underlying tokens substituted) for route discovery
@@ -4095,8 +4102,8 @@ export class CoWAdapter {
         if (process.env.COW_ROUTER === 'ga') {
           gaSplitRoutes = await this.geneticRouter.findOptimalRoutes(routingOrders, marketsForGA, geneticBudgetMs());
         } else {
-          this.localRouter.setTimeBudget(Math.min(gaBudgetMs, routingTimeLeft() * 0.5));
-          gaSplitRoutes = await this.localRouter.findOptimalRoutes(routingOrders, marketsForGA);
+          localRouter.setTimeBudget(Math.min(gaBudgetMs, routingTimeLeft() * 0.5));
+          gaSplitRoutes = await localRouter.findOptimalRoutes(routingOrders, marketsForGA);
           const routed = new Set(gaSplitRoutes.map(x => x.order.uid));
           const missed = routingOrders.filter(o => !routed.has(o.uid));
           const budget = geneticBudgetMs();
@@ -4358,11 +4365,11 @@ export class CoWAdapter {
               // Route the post-fee amount, matching how the order actually executes.
               const sellAmount = BigNumber.from(order.sellAmount).sub(order.feeAmount);
               const buyAmount = sellAmount.gt(0)
-                ? await directMarket.getTokensOut(
+                ? promised(directMarket, await directMarket.getTokensOut(
                     order.sellToken,
                     order.buyToken,
                     sellAmount
-                  )
+                  ), this.marginBps)
                 : BigNumber.from(0);
 
               // Accept when the order's limit is met (surplus >= 0), not the raw
@@ -4692,7 +4699,7 @@ export class CoWAdapter {
    * Get protocol name from market
    */
   private getMarketProtocol(market: EthMarket): string {
-    if (market instanceof BalancerV2Pool) {
+    if (market instanceof AuctionWeightedPool) {
       return 'Balancer V2';
     } else if (market instanceof CurvePool) {
       return 'Curve';

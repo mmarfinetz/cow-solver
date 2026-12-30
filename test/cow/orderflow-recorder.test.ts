@@ -27,9 +27,16 @@ describe('OrderflowRecorder raw auctions', () => {
   it('counts every file toward the limit when derived files are written too', async () => {
     process.env.ORDERFLOW_RAW_ONLY = 'false'; process.env.ORDERFLOW_MAX_MB = '0.02';
     const r: any = new OrderflowRecorder(dir), size = () => files(dir).reduce((a, f) => a + fs.statSync(f).size, 0);
-    r.recordAuction({ ...auction, id: 'a' }, 'arbitrum-one', 'shadow', []); r.recordOutcome('a', 1, 'success', 'arbitrum-one', 'shadow'); await settle(r);
+    r.recordAuction({ ...auction, id: '77' }, 'arbitrum-one', 'shadow', []); r.recordOutcome('77', 1, 'success', 'arbitrum-one', 'shadow'); await settle(r);
     expect(size()).to.be.greaterThan(0); expect(r.bytesUsed).to.equal(size());
     for (let i = 0; i < 40; i++) { r.recordAuction({ ...auction, id: String(i) }, 'arbitrum-one', 'shadow'); r.recordOutcome(String(i), 1, 'success', 'arbitrum-one', 'shadow'); await settle(r); }
     expect(r.full).to.equal(true); expect(size()).to.be.at.most(0.02 * 1048576);
+  });
+
+  it('takes no file name from an outcome that is not one', async () => {
+    const r: any = new OrderflowRecorder(path.join(dir, 'in', 'side'));
+    for (const [id, kind, network, env] of [['../../../outside', 'success', 'arbitrum-one', 'shadow'], ['1/2', 'success', 'arbitrum-one', 'shadow'], ['', 'success', 'arbitrum-one', 'shadow'], ['1', 'x'.repeat(65), 'arbitrum-one', 'shadow'], ['1', 'a,b\nc', 'arbitrum-one', 'shadow'], ['1', 'success', '../../outside', 'shadow'], ['1', 'success', 'arbitrum-one', '..']]) r.recordOutcome(id, 1, kind, network, env);
+    await settle(r); expect(files(dir).filter(f => f.includes('outcome'))).to.deep.equal([]);
+    r.recordOutcome('123', 1, 'success', 'arbitrum-one', 'shadow'); await settle(r); expect(files(dir).filter(f => f.endsWith('outcome.json')).length).to.equal(1);
   });
 });

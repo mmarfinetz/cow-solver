@@ -5,6 +5,7 @@ import { ParsedOrder, OrderExecutionPath } from '../OrderSettlementEngine';
 import { GeneticRouterEngine, GARouterConfig, Chromosome } from '../../engines/GeneticRouterEngine';
 import { DualDecompositionOptimizer } from '../../engines/DualDecompositionOptimizer';
 import { within } from '../utils/within';
+import { promised } from './swapMargin';
 import logger from '../../utils/logger';
 
 /**
@@ -54,6 +55,8 @@ export interface GeneticCoWRouterConfig {
   maxSplitPaths: number;
   minProfitThreshold: BigNumber;
   fallbackOnFailure: boolean;
+  /** Held back from the output of every pool the auction did not list. */
+  marginBps: number;
 }
 
 const DEFAULT_CONFIG: GeneticCoWRouterConfig = {
@@ -62,7 +65,8 @@ const DEFAULT_CONFIG: GeneticCoWRouterConfig = {
   maxGenerations: 10, // RESTORED: 10 generations - time to evolve
   maxSplitPaths: 2,   // Keep at 2
   minProfitThreshold: BigNumber.from(10).pow(15), // 0.001 ETH
-  fallbackOnFailure: true
+  fallbackOnFailure: true,
+  marginBps: 0
 };
 
 /**
@@ -80,7 +84,6 @@ const DEFAULT_CONFIG: GeneticCoWRouterConfig = {
  */
 export class GeneticCoWRouter {
   private config: GeneticCoWRouterConfig;
-  private dualOptimizer: DualDecompositionOptimizer;
   private gaEngine: GeneticRouterEngine;
   private readonly PRECISION = BigNumber.from('1000000000000000000');
   private readonly MIN_PARTIAL_FILL_RATIO = 0.10; // 10% minimum for partial fills
@@ -97,11 +100,7 @@ export class GeneticCoWRouter {
     this.network = network;
 
     // Initialize dual decomposition optimizer (required by GA engine for seeding)
-    this.dualOptimizer = new DualDecompositionOptimizer({
-      maxIterations: 50,
-      maxPathLength: 4,
-      minProfitThreshold: this.config.minProfitThreshold
-    });
+    const dualOptimizer = this.newDualOptimizer();
 
     // Initialize genetic router engine with provider for parallel processing
     const gaConfig: Partial<GARouterConfig> = {
@@ -119,7 +118,7 @@ export class GeneticCoWRouter {
     };
 
     this.gaEngine = new GeneticRouterEngine(
-      this.dualOptimizer,
+      dualOptimizer,
       gaConfig,
       provider,  // Pass provider for parallel processing
       network
@@ -132,6 +131,19 @@ export class GeneticCoWRouter {
       parallelProcessing: !!provider,
       network: network
     });
+  }
+
+  private newDualOptimizer(): DualDecompositionOptimizer {
+    return new DualDecompositionOptimizer({
+      maxIterations: 50,
+      maxPathLength: 4,
+      minProfitThreshold: this.config.minProfitThreshold
+    });
+  }
+
+  /** Both the engine and its optimizer keep the search in progress, and auctions can overlap, so each run gets its own. */
+  private newEngine(): GeneticRouterEngine {
+    return this.gaEngine.fork(this.newDualOptimizer());
   }
 
   /**
@@ -171,11 +183,13 @@ export class GeneticCoWRouter {
    *
    * @param order The parsed order to route
    * @param marketsByToken Available DEX markets indexed by token
+   * @param engine Search engine to use; not shared with any other search
    * @returns Optimal split route or null if no valid route found
    */
   async findOptimalRoute(
     order: ParsedOrder,
-    marketsByToken: MarketsByToken
+    marketsByToken: MarketsByToken,
+    engine = this.newEngine()
   ): Promise<GASplitRoute | null> {
     const startTime = Date.now();
 
@@ -209,7 +223,7 @@ export class GeneticCoWRouter {
       // Pass order parameters so GA optimizes for correct surplus formula:
       // SELL orders: maximize (output - minBuyAmount)
       // BUY orders: maximize (maxSellAmount - input)
-      const gaResult = await this.gaEngine.optimize(
+      const gaResult = await engine.optimize(
         marketsByToken,
         startToken,
         tradeVolume,
@@ -284,6 +298,7 @@ export class GeneticCoWRouter {
   ): Promise<GASplitRoute[]> {
     const results: GASplitRoute[] = [];
     const startTime = Date.now();
+    const engine = this.newEngine();
 
     // Total time budget for ALL orders, with some held back for finishing up
     const TOTAL_TIME_BUDGET_MS = totalBudgetMs;
@@ -343,14 +358,14 @@ export class GeneticCoWRouter {
       const orderBudget = Math.min(allocateBudget(order, i), TOTAL_TIME_BUDGET_MS - elapsed);
 
       // Reset GA state between orders
-      this.gaEngine.reset();
+      engine.reset();
 
       // Set dynamic time budget for this order
-      this.gaEngine.setTimeBudget(orderBudget);
+      engine.setTimeBudget(orderBudget);
 
       try {
         // A generation waiting on RPC quotes does not check the clock, so bound it from outside too.
-        const route = await within(TOTAL_TIME_BUDGET_MS - elapsed, this.findOptimalRoute(order, marketsByToken));
+        const route = await within(TOTAL_TIME_BUDGET_MS - elapsed, this.findOptimalRoute(order, marketsByToken, engine));
         if (route) {
           results.push(route);
         }
@@ -533,7 +548,7 @@ export class GeneticCoWRouter {
             hop.toToken,
             currentAmount
           );
-          currentAmount = output;
+          currentAmount = promised(hop.market as EthMarket, output, this.config.marginBps);
         } catch (error) {
           logger.debug(`[GA Router] Hop calculation error: ${error instanceof Error ? error.message : String(error)}`);
           currentAmount = BigNumber.from(0);

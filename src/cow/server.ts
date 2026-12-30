@@ -11,7 +11,7 @@ import { CoWAuction, SolverResponse } from './types';
 import { SolverWebSocketServer } from './monitoring/WebSocketServer';
 import { solverMetrics } from './monitoring/SolverMetrics';
 import { auctionLogger, AuctionLogEntry, NotifyLogEntry } from './utils/AuctionLogger';
-import { orderflowRecorder } from './research';
+import { isOutcome, orderflowRecorder } from './research';
 import { CompetitionReplay } from './research/CompetitionReplay';
 import { MarketsByToken } from '../types';
 import { isPoolIndexLoaded, getPoolIndex, getCachedMarketsByToken, getLoadTimeMs } from './pools/PoolIndexLoader';
@@ -146,7 +146,7 @@ export class CoWSolverServer {
     });
     this.app.use(limiter);
 
-    // IP Whitelisting for CoW Protocol solver endpoints
+    // IP Whitelisting for CoW Protocol solver endpoints (every POST route is one)
     // Can be overridden with environment variable: COW_PROTOCOL_IPS=ip1,ip2,ip3
     const isDevelopment = process.env.NODE_ENV !== 'production';
     const COW_PROTOCOL_IPS = process.env.COW_PROTOCOL_IPS
@@ -166,10 +166,6 @@ export class CoWSolverServer {
                        req.socket.remoteAddress ||
                        'unknown';
 
-      // Only apply IP whitelist to solver POST endpoints (solve and notify)
-      const isSolverEndpoint = req.method === 'POST' &&
-        (req.path.match(/^\/(shadow|staging|prod)\/[\w-]+(\/solve|\/notify)?$/) || req.path === '/solve' || req.path === '/notify');
-
       // TEMP: Log all /notify attempts to debug missing notifications
       const isNotifyEndpoint = req.path.includes('/notify');
       if (isNotifyEndpoint) {
@@ -180,23 +176,13 @@ export class CoWSolverServer {
         });
       }
 
-      // Apply IP whitelist to solver POST endpoints
-      if (isSolverEndpoint) {
-        if (!COW_PROTOCOL_IPS.includes(clientIP)) {
-          logger.warn(`⛔ REJECTED: Unauthorized IP ${clientIP} attempted to access ${req.path}`);
-          
-          // TEMP: For /notify, accept anyway to test (REMOVE after debugging)
-          if (isNotifyEndpoint) {
-            logger.info(`🔓 ALLOWING /notify from ${clientIP} for debugging`);
-            // Continue to handler
-          } else {
-            return res.status(403).json({
-              error: 'Forbidden: Unauthorized IP address',
-              solutions: []
-            });
-          }
-        }
-        // Authorized requests proceed without per-request logging
+      // By method, not path: a list of paths misses other spellings that Express still routes, such as /solve/
+      if (req.method === 'POST' && !COW_PROTOCOL_IPS.includes(clientIP)) {
+        logger.warn(`⛔ REJECTED: Unauthorized IP ${clientIP} attempted to access ${req.path}`);
+        return res.status(403).json({
+          error: 'Forbidden: Unauthorized IP address',
+          solutions: []
+        });
       }
 
       next();
@@ -860,6 +846,12 @@ export class CoWSolverServer {
 
       // Parse network/env from source (e.g., "shadow/mainnet" or "legacy")
       const [env, network] = source.includes('/') ? source.split('/') : ['unknown', source];
+
+      // These become file names and map keys, so take only what an outcome can look like.
+      if (!isOutcome(String(auctionId), String(kind), network, env)) {
+        logger.warn('Notify ignored: malformed auction id, kind or network');
+        return;
+      }
 
       // Log notify callback asynchronously (non-blocking)
       auctionLogger.logNotify({

@@ -206,6 +206,17 @@ export class GeneticRouterEngine {
     }
 
     /**
+     * An engine with the same settings and quote caches but its own search state,
+     * so that searches can run at the same time.
+     */
+    fork(dualOptimizer: DualDecompositionOptimizer): GeneticRouterEngine {
+        const engine = new GeneticRouterEngine(dualOptimizer, { ...this.config });
+        engine.quoteService = this.quoteService;
+        engine.v3PoolFactory = this.v3PoolFactory;
+        return engine;
+    }
+
+    /**
      * Dynamically set the time budget for GA optimization
      * @param timeBudgetMs Time budget in milliseconds
      */
@@ -860,10 +871,22 @@ export class GeneticRouterEngine {
 
             if (hopRequests.length === 0) continue;
 
-            // Batch fetch this hop's quotes
-            const results = await this.quoteService.batchGetQuotes(
-                hopRequests.map(r => r.request)
-            );
+            // Pools that hold their full state quote themselves. The quote service would ask
+            // Uniswap's quoter instead, which does not know other DEXes' pools.
+            const results: QuoteResult[] = new Array(hopRequests.length);
+            const remote: number[] = [];
+            await Promise.all(hopRequests.map(async ({ state, request }, i) => {
+                const market = state.chromosome.paths[state.pathIndex][hopIdx].market as { quotesLocally?: boolean } & MarketType;
+                if (!market?.quotesLocally) { remote.push(i); return; }
+                const amountOut = await market.getTokensOut(request.tokenIn, request.tokenOut, request.amountIn).catch(() => BigNumber.from(0));
+                results[i] = { request, amountOut, success: amountOut.gt(0), gasEstimate: this.estimateHopGas(state.chromosome.paths[state.pathIndex][hopIdx]) };
+            }));
+
+            // Batch fetch the rest of this hop's quotes
+            if (remote.length > 0) {
+                const fetched = await this.quoteService.batchGetQuotes(remote.map(i => hopRequests[i].request));
+                remote.forEach((i, k) => { results[i] = fetched[k]; });
+            }
 
             // Process results and update states
             for (let i = 0; i < hopRequests.length; i++) {

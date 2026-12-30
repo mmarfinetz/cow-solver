@@ -113,6 +113,11 @@ export interface OwnerRecord {
   avgOrderSizeUsd: string;
 }
 
+/** Whether these can be an auction's outcome. They come from a request and are used as file names, so nothing else may pass. */
+export function isOutcome(auctionId: string, kind: string, network: string, env: string): boolean {
+  return /^\d{1,20}$/.test(auctionId) && [kind, network, env].every(x => /^[\w-]{1,64}$/.test(x));
+}
+
 /**
  * OrderflowRecorder - Main class for recording auction data
  */
@@ -230,7 +235,7 @@ export class OrderflowRecorder {
     network: string,
     env: string
   ): void {
-    if (!this.enabled) return;
+    if (!this.enabled || !isOutcome(auctionId, kind, network, env)) return;
 
     const timestamp = new Date().toISOString();
     const date = timestamp.split('T')[0];

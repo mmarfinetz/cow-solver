@@ -1,5 +1,6 @@
 import { BigNumber, ethers } from 'ethers';
 import { EthMarket } from '../../../EthMarket';
+import { within } from '../../utils/within';
 import { MIN_TICK, MAX_TICK, V3State, V3Tick, quoteExactInput, spacingForFee } from './V3Math';
 
 const MULTICALL3 = '0xcA11bde05977b3631167028862bE2a173976CA11';
@@ -27,18 +28,33 @@ export interface Slot { sqrtPriceX96: bigint; tick: number; liquidity: bigint }
 const word = (hex: string, i: number) => BigInt('0x' + (hex.slice(2 + 64 * i, 66 + 64 * i) || '0'));
 const signed = (x: bigint) => BigInt.asIntN(256, x);
 
-/** Runs calls through Multicall3. A call that fails gives null; a failed batch rejects. */
-export async function multicall(provider: ethers.providers.Provider, list: Call[], block?: number, batch = 150): Promise<(string | null)[]> {
+/** Accept a partial read: a batch that fails or takes longer than `ms` gives nulls, and `failed` hears about it. */
+export interface Lenient { ms: number; failed: (error: any) => void }
+
+/** Runs calls through Multicall3. A call that fails gives null; a failed batch rejects, unless `lenient`. */
+export async function multicall(provider: ethers.providers.Provider, list: Call[], block?: number, batch = 150, lenient?: Lenient): Promise<(string | null)[]> {
   const chunks: Call[][] = [];
   for (let i = 0; i < list.length; i += batch) chunks.push(list.slice(i, i + batch));
   const out: (string | null)[][] = [];
   // Three at a time: quick without tripping public endpoints' rate limits.
   for (let i = 0; i < chunks.length; i += 3) {
-    out.push(...await Promise.all(chunks.slice(i, i + 3).map(async c => {
-      const data = abi.encodeFunctionData('aggregate3', [c.map(x => ({ target: x.target, allowFailure: true, callData: x.data }))]);
-      const raw = await provider.call({ to: MULTICALL3, data }, block);
-      return abi.decodeFunctionResult('aggregate3', raw)[0].map((r: any) => (r.success && r.returnData !== '0x' ? r.returnData : null));
-    })));
+    const round = await Promise.all(chunks.slice(i, i + 3).map(async (c): Promise<(string | null)[] | null> => {
+      const read = async () => {
+        const data = abi.encodeFunctionData('aggregate3', [c.map(x => ({ target: x.target, allowFailure: true, callData: x.data }))]);
+        const raw = await provider.call({ to: MULTICALL3, data }, block);
+        return abi.decodeFunctionResult('aggregate3', raw)[0].map((r: any) => (r.success && r.returnData !== '0x' ? r.returnData : null));
+      };
+      if (!lenient) return read();
+      try {
+        const got = await within(lenient.ms, read());
+        if (!got) lenient.failed({ code: 'TIMEOUT' });
+        return got;
+      } catch (e) { lenient.failed(e); return null; }
+    }));
+    // When a whole round fails the endpoint is down, so do not spend a timeout on each batch that is left.
+    const down = round.every(r => !r);
+    round.forEach((r, k) => out.push(r || chunks[i + k].map(() => null)));
+    if (down) { chunks.slice(i + 3).forEach(c => out.push(c.map(() => null))); break; }
   }
   return out.flat();
 }
@@ -49,8 +65,8 @@ export function poolSlots(pairs: [string, string][]): V3Slot[] {
   return pairs.flatMap(([x, y]) => { const [a, b] = x < y ? [x, y] : [y, x]; return V3_DEXES.flatMap(dex => dex.fees.map(fee => ({ a, b, fee, dex, key: `${dex.name}:${a}:${b}:${fee}` }))); });
 }
 /** Address per slot; null when the factory has no such pool, undefined when the lookup failed. */
-export async function findPools(provider: ethers.providers.Provider, slots: V3Slot[], block?: number): Promise<(V3PoolRef | null | undefined)[]> {
-  const got = await multicall(provider, slots.map(s => ({ target: s.dex.factory, data: abi.encodeFunctionData('getPool', [s.a, s.b, s.fee]) })), block);
+export async function findPools(provider: ethers.providers.Provider, slots: V3Slot[], block?: number, lenient?: Lenient): Promise<(V3PoolRef | null | undefined)[]> {
+  const got = await multicall(provider, slots.map(s => ({ target: s.dex.factory, data: abi.encodeFunctionData('getPool', [s.a, s.b, s.fee]) })), block, 150, lenient);
   return got.map((r, i) => {
     if (!r) return undefined;
     const address = '0x' + r.slice(-40).toLowerCase(), s = slots[i];
@@ -58,8 +74,8 @@ export async function findPools(provider: ethers.providers.Provider, slots: V3Sl
   });
 }
 
-export async function readSlots(provider: ethers.providers.Provider, pools: V3PoolRef[], block?: number): Promise<(Slot | null)[]> {
-  const got = await multicall(provider, pools.flatMap(p => [{ target: p.address, data: SLOT0 }, { target: p.address, data: LIQUIDITY }]), block, 200);
+export async function readSlots(provider: ethers.providers.Provider, pools: V3PoolRef[], block?: number, lenient?: Lenient): Promise<(Slot | null)[]> {
+  const got = await multicall(provider, pools.flatMap(p => [{ target: p.address, data: SLOT0 }, { target: p.address, data: LIQUIDITY }]), block, 200, lenient);
   return pools.map((_, i) => {
     const s = got[2 * i], l = got[2 * i + 1]; if (!s || !l) return null;
     const sqrtPriceX96 = word(s, 0); if (sqrtPriceX96 === 0n) return null;
@@ -71,14 +87,14 @@ export async function readSlots(provider: ethers.providers.Provider, pools: V3Po
 const radius = (spacing: number) => (spacing === 1 ? 4 : 1);
 
 /** Adds the ticks around the current price. Null if any of a pool's words could not be read, since a gap would give wrong quotes. */
-export async function readTicks(provider: ethers.providers.Provider, pools: V3PoolRef[], slots: Slot[], block?: number): Promise<(V3State | null)[]> {
+export async function readTicks(provider: ethers.providers.Provider, pools: V3PoolRef[], slots: Slot[], block?: number, lenient?: Lenient): Promise<(V3State | null)[]> {
   const plan = pools.map((p, i) => {
     const spacing = spacingForFee(p.fee), at = Math.floor(Math.floor(slots[i].tick / spacing) / 256), r = radius(spacing);
     const limit = Math.floor(Math.floor(MAX_TICK / spacing) / 256), lowest = Math.floor(Math.ceil(MIN_TICK / spacing) / 256);
     return { spacing, lo: Math.max(lowest, at - r), hi: Math.min(limit, at + r) };
   });
   const calls = pools.flatMap((p, i) => { const c: Call[] = []; for (let w = plan[i].lo; w <= plan[i].hi; w++) c.push({ target: p.dex.tickLens, data: abi.encodeFunctionData('getPopulatedTicksInWord', [p.address, w]) }); return c; });
-  const got = await multicall(provider, calls, block, 30); // each call reads up to 256 ticks, so keep batches small
+  const got = await multicall(provider, calls, block, 30, lenient); // each call reads up to 256 ticks, so keep batches small
   let k = 0;
   return pools.map((p, i) => {
     const { spacing, lo, hi } = plan[i], ticks: V3Tick[] = []; let whole = true;
@@ -103,10 +119,14 @@ export function worthReading(pools: V3PoolRef[], slots: (Slot | null)[]): number
 /** A V3 pool that quotes from memory, tick by tick. A trade that runs past the ticks in memory quotes zero. */
 export class V3Market extends EthMarket {
   readonly fee: number;
+  /** The same tier, under the name the genetic router reads. */
+  readonly feeTier: number;
+  /** getTokensOut is exact and needs no RPC, so it is always the better source for a quote. */
+  readonly quotesLocally = true;
   readonly quoter?: string;
   constructor(address: string, token0: string, token1: string, protocol: string, readonly state: V3State, quoter?: string) {
     super(address, [token0, token1], protocol, token0);
-    this.fee = state.fee; this.quoter = quoter;
+    this.fee = this.feeTier = state.fee; this.quoter = quoter;
   }
   async getTokensOut(tokenIn: string, tokenOut: string, amountIn: BigNumber): Promise<BigNumber> {
     const i = tokenIn.toLowerCase(), o = tokenOut.toLowerCase(), [t0, t1] = this.tokens.map(t => t.toLowerCase());
@@ -115,6 +135,12 @@ export class V3Market extends EthMarket {
   }
   async updateReserves(): Promise<void> { /* the cache replaces the market instead */ }
   async getTradingFee(): Promise<BigNumber> { return BigNumber.from(this.fee); }
+  /** The same pool, settled through this entry of the auction's liquidity list. */
+  listedAs(auctionLiquidityIndex?: number): V3Market {
+    const m = new V3Market(this.marketAddress, this.tokens[0], this.tokens[1], this.protocol, this.state, this.quoter);
+    m.auctionLiquidityIndex = auctionLiquidityIndex;
+    return m;
+  }
 }
 export const marketFor = (p: V3PoolRef, s: V3State) => new V3Market(p.address, p.token0, p.token1, p.dex.name, s, p.dex.quoter);
 

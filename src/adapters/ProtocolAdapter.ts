@@ -1,5 +1,6 @@
 import { BigNumber } from "@ethersproject/bignumber";
 import { Contract } from "@ethersproject/contracts";
+import { AddressZero } from "@ethersproject/constants";
 import { Provider } from "@ethersproject/providers";
 import { EthMarket, MarketType, BuyCalls } from "../EthMarket";
 import { CurvePool } from "../markets/CurvePool";
@@ -8,6 +9,8 @@ import { DODOV2Pool } from "../markets/DODOV2Pool";
 import { KyberDMMPool } from "../markets/KyberDMMPool";
 import { logInfo, logError, logDebug } from "../utils/logger";
 
+/** Camelot V2 has no swapExactTokensForTokens, only a variant that also takes a referrer. */
+const CAMELOT_V2_ROUTER = '0xc873fecbd354f5a56e00e710b90ef4201db2448d';
 const ROUTERS_WITH_DEADLINE = new Set(['0x1b81d678ffb9c0263b24a97847620c99d213eb14', '0xe592427a0aece92de3edee1f18e0157c05861564']);
 
 export interface SwapParams {
@@ -88,7 +91,8 @@ export class ProtocolAdapter {
      */
     private async encodeUniswapV2Swap(params: SwapParams): Promise<EncodedSwap> {
         const routerAbi = [
-            "function swapExactTokensForTokens(uint amountIn, uint amountOutMin, address[] path, address to, uint deadline) returns (uint[] amounts)"
+            "function swapExactTokensForTokens(uint amountIn, uint amountOutMin, address[] path, address to, uint deadline) returns (uint[] amounts)",
+            "function swapExactTokensForTokensSupportingFeeOnTransferTokens(uint amountIn, uint amountOutMin, address[] path, address to, address referrer, uint deadline)"
         ];
         
         // Assuming standard router address - would need to get from params.metadata
@@ -98,13 +102,10 @@ export class ProtocolAdapter {
         const deadline = params.deadline || Math.floor(Date.now() / 1000) + 60 * 20;
         const path = [params.tokenIn, params.tokenOut];
         
-        const calldata = router.interface.encodeFunctionData('swapExactTokensForTokens', [
-            params.amountIn,
-            params.minAmountOut,
-            path,
-            params.recipient,
-            deadline
-        ]);
+        const swap = [params.amountIn, params.minAmountOut, path, params.recipient];
+        const calldata = routerAddress.toLowerCase() === CAMELOT_V2_ROUTER
+            ? router.interface.encodeFunctionData('swapExactTokensForTokensSupportingFeeOnTransferTokens', [...swap, AddressZero, deadline])
+            : router.interface.encodeFunctionData('swapExactTokensForTokens', [...swap, deadline]);
         
         return {
             target: routerAddress,
