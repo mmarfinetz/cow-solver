@@ -1,3 +1,4 @@
+import { getV3PoolCache } from './pools/v3/V3PoolCache';
 import express, { Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import { createServer, Server as HTTPServer } from 'http';
@@ -657,6 +658,7 @@ export class CoWSolverServer {
             ? ((reserveStats.successfulRefreshes / reserveStats.totalRefreshes) * 100).toFixed(1) + '%'
             : 'n/a'
         } : null,
+        v3Pools: getV3PoolCache()?.stats() || null,
         // Authoritative win rate from /notify callbacks (works across restarts)
         notifyWinRate: notifyWinRate.winRate.toFixed(2) + '%',
         notifyWins: notifyWinRate.wins,

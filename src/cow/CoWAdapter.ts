@@ -51,6 +51,8 @@ import {
 } from './utils/AaveUnwrapper';
 import { setLiveQuoteProvider } from './pools/PoolIndexLoader';
 import { getReservePreloader } from './pools/ReservePreloader';
+import { getV3PoolCache } from './pools/v3/V3PoolCache';
+import { marketFromAuction } from './pools/v3/V3PoolReader';
 import { SyntheticHubBridgeFinder } from './pools/SyntheticHubBridgeFinder';
 
 export class CoWAdapter {
@@ -761,6 +763,13 @@ export class CoWAdapter {
     }
 
     return { marketsByToken: relevantMarkets, auctionMarkets, orders, auctionLiquidityIndex };
+  }
+
+  /** Tokens to have V3 pools ready for, largest orders first. Aave tokens are routed as the token they wrap. */
+  private v3Tokens(auction: CoWAuction): string[] {
+    const value = (o: any) => { try { return Number(o.sellAmount) * Number(auction.tokens?.[o.sellToken]?.referencePrice || 0); } catch { return 0; } };
+    return [...(auction.orders || [])].sort((a, b) => value(b) - value(a))
+      .flatMap(o => [detectAToken(o.sellToken, this.networkName).underlyingToken || o.sellToken, o.buyToken]);
   }
 
   /** Cached markets plus the auction's pools, which come first and replace cached copies of the same pool. */
@@ -2387,7 +2396,11 @@ export class CoWAdapter {
 
       // Map various pool kinds to our internal types
       // CoW might send: ConstantProduct, constant_product, constant-product, uniswap, etc.
-      if (poolKind.includes('constant') ||
+      const v3 = poolKind.includes('concentrated') || poolKind.includes('v3') ? marketFromAuction(pool) : null;
+      if (v3) {
+        market = v3; // came with its ticks, so it quotes exactly
+      }
+      else if (poolKind.includes('constant') ||
           poolKind.includes('product') ||
           poolKind.includes('uniswap') ||
           poolKind === 'amm' ||
@@ -3992,6 +4005,10 @@ export class CoWAdapter {
       this.localRouter.setTimeBudget(gaBudgetMs);
       this.splitRoutingGA.setTimeBudget(gaBudgetMs);
 
+      // Bring V3 pools for this auction's tokens up to date while the rest of the auction is parsed.
+      const v3Cache = this.networkName === 'arbitrum-one' ? getV3PoolCache() : null;
+      const v3Ready = v3Cache?.prepare(this.v3Tokens(auction), Math.min(500, globalDeadlineMs * 0.2));
+
       // Step 1: Convert CoW liquidity format to our internal market format
       const { marketsByToken, auctionMarkets, auctionLiquidityIndex } = await this.parseAuction(auction, discoveryTimeoutMs);
 
@@ -4065,6 +4082,10 @@ export class CoWAdapter {
         if (preloader) {
           marketsForGA = preloader.filterToCachedPools(this.cachedMarketsByToken);
           logger.info(`🔧 GA using ${preloader.getCachedPoolCount()} cached pools (filtered from ${Object.values(this.cachedMarketsByToken).flat().length} total)`);
+        }
+        if (v3Cache) {
+          await v3Ready;
+          marketsForGA = v3Cache.mergeInto(marketsForGA);
         }
         marketsForGA = this.withAuctionPools(marketsForGA, auctionMarkets);
 

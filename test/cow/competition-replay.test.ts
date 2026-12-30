@@ -118,6 +118,7 @@ describe('Competition replay', () => {
         else if (sig === id('getPool(address,address,uint24)')) { const [x, y, f] = ethers.utils.defaultAbiCoder.decode(['address', 'address', 'uint24'], '0x' + c.callData.slice(10)); d = '0x' + pad([x, y].map((q: string) => q.toLowerCase()).sort().join() === [W, U].sort().join() && f === 500 ? pool : 0); }
         else if (sig === id('slot0()')) d = '0x' + pad(Q96) + '0'.repeat(384);
         else if (sig === id('liquidity()')) d = '0x' + pad(bn(10).pow(24));
+        else if (sig === id('getPopulatedTicksInWord(address,int16)')) d = '0x' + pad(32) + pad(0);
         return { success: true, returnData: d };
       });
       return abi.encodeFunctionResult('aggregate3', [out]);
@@ -126,7 +127,7 @@ describe('Competition replay', () => {
     expect(blocks.every(b => b === 123)).to.equal(true); expect(r.v3Count).to.be.greaterThan(0); expect(r.v2Count).to.be.greaterThan(0);
     const x = bn(10).pow(18), cam = r.v2[W].find((m: any) => m.protocol === 'camelot')!, f = x.mul(99700);
     expect((await cam.getTokensOut(W, U, x)).toString()).to.equal(f.mul(bn(10).pow(12)).div(bn(10).pow(20).mul(100000).add(f)).toString());
-    const v3 = r.all[W].find((m: any) => m.v3)! as any, y = await v3.getTokensOut(W, U, x); // price 1, 0.05% fee
+    const v3 = r.all[W].find((m: any) => m.protocol === 'UniswapV3')! as any, y = await v3.getTokensOut(W, U, x); // price 1, 0.05% fee
     expect(Number(y.toString()) / 1e18).to.be.closeTo(0.9995 * (1 - 0.9995e-6), 1e-9);
   });
 

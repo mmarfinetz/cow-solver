@@ -4,19 +4,24 @@ import { BigNumber } from 'ethers';
 import { MarketsByToken } from '../../types';
 import { ParsedOrder } from '../OrderSettlementEngine';
 import { LocalSearchRouter, RoutedPlan, scalePlan } from '../routing/LocalSearchRouter';
-import { PoolReader, HUBS } from './ArbitrumPoolReader';
+import { PoolReader } from './ArbitrumPoolReader';
+import { HUBS } from '../pools/v3/V3PoolReader';
 import logger from '../../utils/logger';
 
 const E18 = BigNumber.from(10).pow(18);
 const BASE_GAS = 200000; // settlement overhead plus one trade
 const GAS_PER_SWAP = 130000;
+const METHOD = 2;
 
 interface ApiTrade { id: string; sellAmount: string; buyAmount: string; sellToken: string; buyToken: string }
 interface ApiSolution { solverAddress: string; score: string; ranking: number; isWinner: boolean; orders: ApiTrade[] }
 export interface Competition { auctionId: number; auctionStartBlock: number; auction: { orders: string[]; prices: Record<string, string> }; solutions: ApiSolution[] }
 export interface ApiOrder { uid: string; sellAmount: string; buyAmount: string; sellToken: string; buyToken: string; kind: 'sell' | 'buy'; partiallyFillable: boolean; class?: string }
 
-export interface ReplayAttempt { score: string; rank: number; gapBps: number; swaps: number; pools: string[]; netAmount: string }
+export interface ReplayAttempt { score: string; rank: number; gapBps: number; swaps: number; pools: string[]; netAmount: string;
+  /** Our local quote minus the quoter contracts' answer at the same block. Should be zero. */
+  quoteErrorBps?: number;
+}
 export interface ReplayRow {
   time: string; auctionId: number; block: number; order: string; kind: string; sellToken: string; buyToken: string;
   valueEth: number; bids: number; best: string; second: string | null;
@@ -27,6 +32,8 @@ export interface ReplayRow {
    */
   feeBps: number | null;
   v2: ReplayAttempt | null; v2v3: ReplayAttempt | null; note?: string;
+  /** 2: V3 quotes cross ticks. Rows without it held V3 liquidity constant, and are left out of the summary. */
+  method?: number;
 }
 
 export class RateLimited extends Error { constructor(public retryAfterMs = 0) { super('rate limited'); } }
@@ -136,7 +143,7 @@ export class CompetitionReplay {
       const top = bids[0], t = top.orders[0], sellToken = t.sellToken.toLowerCase(), buyToken = t.buyToken.toLowerCase();
       const row: ReplayRow = {
         time: new Date().toISOString(), auctionId: c.auctionId, block: c.auctionStartBlock, order: uid, kind: 'unknown', sellToken, buyToken,
-        valueEth: 0, bids: bids.length, best: top.score, second: bids[1]?.score || null, feeBps: null, v2: null, v2v3: null,
+        valueEth: 0, bids: bids.length, best: top.score, second: bids[1]?.score || null, feeBps: null, v2: null, v2v3: null, method: METHOD,
       };
       // One order that fails keeps its row, with the reason, and leaves the others alone.
       try { await this.idle(); await this.replayOrder(c, row, bids, prices, gasPrice); } catch (e) {
@@ -180,6 +187,7 @@ export class CompetitionReplay {
         score: score.toString(), rank: 1 + bids.filter(b => BigNumber.from(b.score).gt(score)).length,
         gapBps: num(BigNumber.from(top.score).sub(score)) / num(value) * 1e4, swaps,
         pools: fill.plan.legs.map(l => l.path.map(p => p.protocol).join('>')), netAmount: (order.kind === 'sell' ? exact : fill.plan.input).toString(),
+        quoteErrorBps: exact.isZero() ? undefined : num(fill.plan.output.sub(exact)) / num(exact) * 1e4,
       };
     };
     row.v2 = await this.whenIdle(() => attempt(pools.v2));
@@ -188,8 +196,9 @@ export class CompetitionReplay {
   }
 
   summary() {
+    const rows = this.rows.filter(r => r.method === METHOD);
     const part = (k: 'v2' | 'v2v3') => {
-      const done = this.rows.filter(r => r[k]), gaps = done.map(r => (r[k] as ReplayAttempt).gapBps).sort((a, b) => a - b);
+      const done = rows.filter(r => r[k]), gaps = done.map(r => (r[k] as ReplayAttempt).gapBps).sort((a, b) => a - b);
       return {
         routed: done.length, wouldWin: done.filter(r => (r[k] as ReplayAttempt).rank === 1).length,
         validBids: done.filter(r => !(r[k] as ReplayAttempt).score.startsWith('-')).length,
@@ -197,8 +206,10 @@ export class CompetitionReplay {
       };
     };
     return {
-      auctionsThisRun: this.auctions, orders: this.rows.length, scoreCheckFailed: this.rows.filter(r => typeof r.feeBps === 'number' && r.feeBps < -0.001).length,
-      v2: part('v2'), v2v3: part('v2v3'), rateLimited: this.rateLimited, pausedForSeconds: Math.max(0, Math.round((this.resumeAt - Date.now()) / 1000)), errors: this.errors, lastError: this.lastError, stopped: this.stopped, recent: this.rows.slice(-20),
+      auctionsThisRun: this.auctions, orders: rows.length, earlierMethodRows: this.rows.length - rows.length,
+      maxQuoteErrorBps: rows.reduce((a, r) => Math.max(a, Math.abs(r.v2v3?.quoteErrorBps || 0)), 0),
+      scoreCheckFailed: rows.filter(r => typeof r.feeBps === 'number' && r.feeBps < -0.001).length,
+      v2: part('v2'), v2v3: part('v2v3'), rateLimited: this.rateLimited, pausedForSeconds: Math.max(0, Math.round((this.resumeAt - Date.now()) / 1000)), errors: this.errors, lastError: this.lastError, stopped: this.stopped, recent: rows.slice(-20),
     };
   }
 

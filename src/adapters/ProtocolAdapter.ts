@@ -8,6 +8,8 @@ import { DODOV2Pool } from "../markets/DODOV2Pool";
 import { KyberDMMPool } from "../markets/KyberDMMPool";
 import { logInfo, logError, logDebug } from "../utils/logger";
 
+const ROUTERS_WITH_DEADLINE = new Set(['0x1b81d678ffb9c0263b24a97847620c99d213eb14', '0xe592427a0aece92de3edee1f18e0157c05861564']);
+
 export interface SwapParams {
     protocol: string;
     poolAddress: string;
@@ -118,12 +120,14 @@ export class ProtocolAdapter {
      */
     private async encodeUniswapV3Swap(params: SwapParams): Promise<EncodedSwap> {
         // SwapRouter02 ABI for exactInputSingle
+        const routerAddress = params.metadata?.router || '0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45';
+        // PancakeSwap's SwapRouter and Uniswap's first SwapRouter take a deadline; SwapRouter02 does not.
+        // The wrong form has a different selector, so the call reverts.
+        const takesDeadline = ROUTERS_WITH_DEADLINE.has(routerAddress.toLowerCase());
         const routerAbi = [
-            "function exactInputSingle(tuple(address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) params) payable returns (uint256 amountOut)"
+            `function exactInputSingle(tuple(address tokenIn, address tokenOut, uint24 fee, address recipient, ${takesDeadline ? 'uint256 deadline, ' : ''}uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) params) payable returns (uint256 amountOut)`
         ];
 
-        // Arbitrum SwapRouter02 address
-        const routerAddress = params.metadata?.router || '0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45';
         const router = new Contract(routerAddress, routerAbi, this.provider);
 
         // Get fee tier from metadata or default to 3000 (0.3%)
@@ -135,6 +139,7 @@ export class ProtocolAdapter {
             tokenOut: params.tokenOut,
             fee: fee,
             recipient: params.recipient,
+            ...(takesDeadline && { deadline: Math.floor(Date.now() / 1000) + 3600 }),
             amountIn: params.amountIn,
             amountOutMinimum: params.minAmountOut,
             sqrtPriceLimitX96: 0  // No price limit
