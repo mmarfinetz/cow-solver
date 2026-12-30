@@ -28,35 +28,59 @@ export interface Slot { sqrtPriceX96: bigint; tick: number; liquidity: bigint }
 const word = (hex: string, i: number) => BigInt('0x' + (hex.slice(2 + 64 * i, 66 + 64 * i) || '0'));
 const signed = (x: bigint) => BigInt.asIntN(256, x);
 
-/** Accept a partial read: a batch that fails or takes longer than `ms` gives nulls, and `failed` hears about it. */
+/** What a call returned, null if the call itself failed, or undefined if a lenient read never got an answer. */
+export type Answer = string | null | undefined;
+/** Accept a partial read: a batch that fails, or takes longer than `ms`, goes unanswered and `failed` hears about it. */
 export interface Lenient { ms: number; failed: (error: any) => void }
 
-/** Runs calls through Multicall3. A call that fails gives null; a failed batch rejects, unless `lenient`. */
-export async function multicall(provider: ethers.providers.Provider, list: Call[], block?: number, batch = 150, lenient?: Lenient): Promise<(string | null)[]> {
+/** Runs calls through Multicall3. A batch the endpoint fails to answer rejects, unless `lenient`. */
+export async function multicall(provider: ethers.providers.Provider, list: Call[], block?: number, batch = 150, lenient?: Lenient): Promise<Answer[]> {
   const chunks: Call[][] = [];
   for (let i = 0; i < list.length; i += batch) chunks.push(list.slice(i, i + batch));
-  const out: (string | null)[][] = [];
+  const out: Answer[][] = [];
   // Three at a time: quick without tripping public endpoints' rate limits.
   for (let i = 0; i < chunks.length; i += 3) {
-    const round = await Promise.all(chunks.slice(i, i + 3).map(async (c): Promise<(string | null)[] | null> => {
-      const read = async () => {
-        const data = abi.encodeFunctionData('aggregate3', [c.map(x => ({ target: x.target, allowFailure: true, callData: x.data }))]);
-        const raw = await provider.call({ to: MULTICALL3, data }, block);
-        return abi.decodeFunctionResult('aggregate3', raw)[0].map((r: any) => (r.success && r.returnData !== '0x' ? r.returnData : null));
-      };
-      if (!lenient) return read();
-      try {
-        const got = await within(lenient.ms, read());
-        if (!got) lenient.failed({ code: 'TIMEOUT' });
-        return got;
-      } catch (e) { lenient.failed(e); return null; }
-    }));
-    // When a whole round fails the endpoint is down, so do not spend a timeout on each batch that is left.
-    const down = round.every(r => !r);
-    round.forEach((r, k) => out.push(r || chunks[i + k].map(() => null)));
-    if (down) { chunks.slice(i + 3).forEach(c => out.push(c.map(() => null))); break; }
+    const round = await Promise.all(chunks.slice(i, i + 3).map(c => aggregate(provider, c, block, lenient)));
+    out.push(...round);
+    // When a whole round goes unanswered the endpoint is down, so do not spend a timeout on each batch that is left.
+    if (round.flat().every(r => r === undefined)) { out.push(...chunks.slice(i + 3).map(c => c.map(() => undefined))); break; }
   }
   return out.flat();
+}
+
+async function aggregate(provider: ethers.providers.Provider, c: Call[], block?: number, lenient?: Lenient): Promise<Answer[]> {
+  const read = async (): Promise<Answer[]> => {
+    const data = abi.encodeFunctionData('aggregate3', [c.map(x => ({ target: x.target, allowFailure: true, callData: x.data }))]);
+    const raw = await provider.call({ to: MULTICALL3, data }, block);
+    return abi.decodeFunctionResult('aggregate3', raw)[0].map((r: any) => (r.success && r.returnData !== '0x' ? r.returnData : null));
+  };
+  try {
+    if (!lenient) return await read();
+    const got = await within(lenient.ms, read()); if (got) return got;
+    lenient.failed({ code: 'TIMEOUT' });
+  } catch (e: any) {
+    if (refused(e) && c.length > 1) {
+      // Most likely past the endpoint's gas limit. Halves need less.
+      const half = c.length >> 1;
+      return [...await aggregate(provider, c.slice(0, half), block, lenient), ...await aggregate(provider, c.slice(half), block, lenient)];
+    }
+    if (!lenient) throw e;
+    lenient.failed(e);
+  }
+  return c.map(() => undefined);
+}
+
+/**
+ * Whether the node itself turned the batch down, so that a smaller one may work. ethers gives every failed
+ * eth_call the code CALL_EXCEPTION, also when the endpoint is overloaded or out of reach. Splitting then
+ * would only add to its load.
+ */
+function refused(e: any): boolean {
+  if (e?.code !== 'CALL_EXCEPTION') return false;
+  const http = e.error, rpc = http?.error?.code;
+  if (!http) return true;
+  if (typeof rpc === 'number') return rpc !== -32005 && rpc !== 429; // the codes for a rate limit
+  return http.status === 413 || /"code"\s*:\s*-32(?!005)/.test(String(http.body));
 }
 
 export interface V3Slot { a: string; b: string; fee: number; dex: V3Dex; key: string }
@@ -94,7 +118,11 @@ export async function readTicks(provider: ethers.providers.Provider, pools: V3Po
     return { spacing, lo: Math.max(lowest, at - r), hi: Math.min(limit, at + r) };
   });
   const calls = pools.flatMap((p, i) => { const c: Call[] = []; for (let w = plan[i].lo; w <= plan[i].hi; w++) c.push({ target: p.dex.tickLens, data: abi.encodeFunctionData('getPopulatedTicksInWord', [p.address, w]) }); return c; });
-  const got = await multicall(provider, calls, block, 30, lenient); // each call reads up to 256 ticks, so keep batches small
+  // Each call reads up to 256 ticks, about 3M gas, so keep batches small.
+  const got = await multicall(provider, calls, block, 10, lenient);
+  // A call that ran out of gas inside a batch looks like any other failure, so ask again on its own.
+  const failed = got.flatMap((r, i) => (r === null ? [i] : []));
+  if (failed.length) (await multicall(provider, failed.map(i => calls[i]), block, 1, lenient)).forEach((r, j) => { got[failed[j]] = r; });
   let k = 0;
   return pools.map((p, i) => {
     const { spacing, lo, hi } = plan[i], ticks: V3Tick[] = []; let whole = true;

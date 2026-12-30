@@ -1,9 +1,10 @@
 import { expect } from 'chai';
 import { BigNumber, ethers } from 'ethers';
 import { readFileSync } from 'fs';
+import { createServer } from 'http';
 import { join } from 'path';
 import { liquidityAt, quoteExactInput, sqrtRatioAtTick, V3State } from '../../src/cow/pools/v3/V3Math';
-import { HUBS, marketFromAuction, readSlots, readTicks, V3Market, V3PoolRef, V3_DEXES } from '../../src/cow/pools/v3/V3PoolReader';
+import { HUBS, marketFromAuction, multicall, readSlots, readTicks, V3Market, V3PoolRef, V3_DEXES } from '../../src/cow/pools/v3/V3PoolReader';
 import { resetV3PoolCache, V3PoolCache } from '../../src/cow/pools/v3/V3PoolCache';
 import { normalizeAuctionLiquidity } from '../../src/cow/utils/ApiLiquidityNormalizer';
 import { ProtocolAdapter } from '../../src/adapters/ProtocolAdapter';
@@ -21,12 +22,14 @@ const abi = new ethers.utils.Interface([
 interface FakePool { address: string; a: string; b: string; fee: number; spacing: number; tick: number; L: bigint; ticks: [number, bigint][]; dex?: number }
 /** A chain holding only these pools, answering through Multicall3 as the real contracts would. */
 function chain(pools: FakePool[]) {
-  const state = { count: {} as Record<string, number>, calls: 0, fail: false, failIf: null as null | ((names: string[]) => boolean), hangIf: null as null | ((names: string[]) => boolean), logs: null as any[] | null, block: 100, provider: null as any };
+  const state = { count: {} as Record<string, number>, calls: 0, fail: false, gasLimit: Infinity, failIf: null as null | ((names: string[]) => boolean), hangIf: null as null | ((names: string[]) => boolean), logs: null as any[] | null, block: 100, provider: null as any };
   state.provider = { call: async (tx: any) => {
     if (state.fail) throw Object.assign(new Error('https://secret-rpc/key'), { code: 'SERVER_ERROR' });
     const batch = abi.decodeFunctionData('aggregate3', tx.data)[0], names = batch.map((c: any) => abi.getFunction(c.callData.slice(0, 10)).name); state.calls++;
     if (state.hangIf?.(names)) return new Promise(() => {});
     if (state.failIf?.(names)) throw Object.assign(new Error('one batch'), { code: 'SERVER_ERROR' });
+    // Like a real endpoint, refuse a batch that reads too many ticks.
+    if (names.filter((n: string) => n === 'getPopulatedTicksInWord').length > state.gasLimit) throw Object.assign(new Error('out of gas'), { code: 'CALL_EXCEPTION' });
     const out = batch.map((c: any) => {
       const f = abi.getFunction(c.callData.slice(0, 10)), args = abi.decodeFunctionData(f, c.callData), at = (s: string) => pools.find(p => p.address === s.toLowerCase())!;
       state.count[f.name] = (state.count[f.name] || 0) + 1;
@@ -72,6 +75,24 @@ describe('Reading V3 pools', () => {
     const [s] = await readTicks(c.provider, [ref(p)], [slot!]);
     expect(s!.ticks).to.deep.equal([{ index: -197000, net: 10n ** 18n }, { index: -195500, net: -(10n ** 18n) }]);
     expect(s!.minTick <= -198810 && s!.maxTick >= -193690).to.equal(true);
+  });
+  it('splits a batch the endpoint refuses for gas, and still gets every tick', async () => {
+    const pools = Array.from({ length: 12 }, (_, i) => wethUsdc(i + 1, 10n ** 18n)), c = chain(pools), refs = pools.map(ref);
+    const slots = (await readSlots(c.provider, refs)).map(s => s!), want = await readTicks(c.provider, refs, slots);
+    c.gasLimit = 2; expect(await readTicks(c.provider, refs, slots)).to.deep.equal(want); expect(want.every(s => s!.ticks.length === 2)).to.equal(true);
+  });
+  it('splits only what the node itself refused, not a batch that met an overloaded endpoint', async () => {
+    const calls = Array.from({ length: 16 }, () => ({ target: id(1), data: abi.encodeFunctionData('liquidity') }));
+    const asked = async (answer: { status: number; body: string } | null, lenient?: any) => {
+      let n = 0; const s = createServer((_q, r) => { n++; if (answer) { r.writeHead(answer.status, { 'content-type': 'application/json' }); r.end(answer.body); } }); await new Promise<void>(r => s.listen(0, '127.0.0.1', r));
+      const p = new ethers.providers.StaticJsonRpcProvider({ url: `http://127.0.0.1:${(s.address() as any).port}`, timeout: 300, throttleLimit: 1 }, 42161);
+      const got = await multicall(p, calls, undefined, 16, lenient).catch(e => e.code); (s as any).closeAllConnections?.(); s.close(); return { n, got };
+    };
+    const rpc = (code: number, message: string) => JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code, message } });
+    for (const [status, body] of [[429, 'slow down'], [503, 'down'], [200, rpc(-32005, 'rate limited')]] as [number, string][]) expect(await asked({ status, body }), `${status} ${body}`).to.deep.equal({ n: 1, got: 'CALL_EXCEPTION' });
+    expect((await asked(null)).n, 'timeout').to.equal(1);
+    expect((await asked({ status: 200, body: rpc(-32000, 'out of gas') })).n, 'halves, down to one call').to.equal(5);
+    let told = 0; const soft = await asked({ status: 503, body: 'down' }, { ms: 1000, failed: () => { told++; } }); expect([soft.n, told]).to.deep.equal([1, 1]); expect(soft.got).to.deep.equal(calls.map(() => undefined));
   });
   it('reads auction pools in CoW\'s own format, and quotes them tick by tick', async () => {
     for (const v of vectors) {

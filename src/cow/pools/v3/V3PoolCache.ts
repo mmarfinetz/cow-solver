@@ -129,7 +129,7 @@ export class V3PoolCache {
     const take = (queue: Map<string, Pair>, n = Infinity) => { const out: Pair[] = []; for (const [k, p] of queue) { if (out.length >= n) break; out.push(p); queue.delete(k); } return out; };
     while (this.urgent.size || this.unknown.size || this.idle.size) {
       let ok = true;
-      const lenient: Lenient = { ms: READ_MS, failed: e => { ok = false; this.lastError = e?.code || 'read failed'; } }; // the message can hold the RPC URL
+      const lenient: Lenient = { ms: READ_MS, failed: e => { ok = false; this.lastError = String(e?.error?.error?.code || e?.error?.code || e?.code || 'read failed'); } }; // never the message, which can hold the RPC URL
       try {
         if (this.urgent.size) {
           const pairs = take(this.urgent); await this.load(pairs, true, lenient);
