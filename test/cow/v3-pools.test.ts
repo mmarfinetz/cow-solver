@@ -20,9 +20,12 @@ const abi = new ethers.utils.Interface([
 interface FakePool { address: string; a: string; b: string; fee: number; spacing: number; tick: number; L: bigint; ticks: [number, bigint][]; dex?: number }
 /** A chain holding only these pools, answering through Multicall3 as the real contracts would. */
 function chain(pools: FakePool[]) {
-  const state = { count: {} as Record<string, number>, fail: false, provider: null as any };
+  const state = { count: {} as Record<string, number>, fail: false, gasLimit: Infinity, provider: null as any };
   state.provider = { call: async (tx: any) => {
     if (state.fail) throw Object.assign(new Error('https://secret-rpc/key'), { code: 'SERVER_ERROR' });
+    // Like a real endpoint, refuse a batch that reads too many ticks.
+    const words = abi.decodeFunctionData('aggregate3', tx.data)[0].filter((c: any) => c.callData.startsWith(abi.getSighash('getPopulatedTicksInWord'))).length;
+    if (words > state.gasLimit) throw Object.assign(new Error('out of gas'), { code: 'CALL_EXCEPTION' });
     const out = abi.decodeFunctionData('aggregate3', tx.data)[0].map((c: any) => {
       const f = abi.getFunction(c.callData.slice(0, 10)), args = abi.decodeFunctionData(f, c.callData), at = (s: string) => pools.find(p => p.address === s.toLowerCase())!;
       state.count[f.name] = (state.count[f.name] || 0) + 1;
@@ -65,6 +68,11 @@ describe('Reading V3 pools', () => {
     const [s] = await readTicks(c.provider, [ref(p)], [slot!]);
     expect(s!.ticks).to.deep.equal([{ index: -197000, net: 10n ** 18n }, { index: -195500, net: -(10n ** 18n) }]);
     expect(s!.minTick <= -198810 && s!.maxTick >= -193690).to.equal(true);
+  });
+  it('splits a batch the endpoint refuses for gas, and still gets every tick', async () => {
+    const pools = Array.from({ length: 12 }, (_, i) => wethUsdc(i + 1, 10n ** 18n)), c = chain(pools), refs = pools.map(ref);
+    const slots = (await readSlots(c.provider, refs)).map(s => s!), want = await readTicks(c.provider, refs, slots);
+    c.gasLimit = 2; expect(await readTicks(c.provider, refs, slots)).to.deep.equal(want); expect(want.every(s => s!.ticks.length === 2)).to.equal(true);
   });
   it('reads auction pools in CoW\'s own format, and quotes them tick by tick', async () => {
     for (const v of vectors) {

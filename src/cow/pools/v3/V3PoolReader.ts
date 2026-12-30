@@ -34,13 +34,22 @@ export async function multicall(provider: ethers.providers.Provider, list: Call[
   const out: (string | null)[][] = [];
   // Three at a time: quick without tripping public endpoints' rate limits.
   for (let i = 0; i < chunks.length; i += 3) {
-    out.push(...await Promise.all(chunks.slice(i, i + 3).map(async c => {
-      const data = abi.encodeFunctionData('aggregate3', [c.map(x => ({ target: x.target, allowFailure: true, callData: x.data }))]);
-      const raw = await provider.call({ to: MULTICALL3, data }, block);
-      return abi.decodeFunctionResult('aggregate3', raw)[0].map((r: any) => (r.success && r.returnData !== '0x' ? r.returnData : null));
-    })));
+    out.push(...await Promise.all(chunks.slice(i, i + 3).map(c => aggregate(provider, c, block))));
   }
   return out.flat();
+}
+
+async function aggregate(provider: ethers.providers.Provider, c: Call[], block?: number): Promise<(string | null)[]> {
+  try {
+    const data = abi.encodeFunctionData('aggregate3', [c.map(x => ({ target: x.target, allowFailure: true, callData: x.data }))]);
+    const raw = await provider.call({ to: MULTICALL3, data }, block);
+    return abi.decodeFunctionResult('aggregate3', raw)[0].map((r: any) => (r.success && r.returnData !== '0x' ? r.returnData : null));
+  } catch (e: any) {
+    // The batch itself reverted, most likely past the endpoint's gas limit. Halves need less.
+    if (e?.code !== 'CALL_EXCEPTION' || c.length === 1) throw e;
+    const half = c.length >> 1;
+    return [...await aggregate(provider, c.slice(0, half), block), ...await aggregate(provider, c.slice(half), block)];
+  }
 }
 
 export interface V3Slot { a: string; b: string; fee: number; dex: V3Dex; key: string }
@@ -78,7 +87,11 @@ export async function readTicks(provider: ethers.providers.Provider, pools: V3Po
     return { spacing, lo: Math.max(lowest, at - r), hi: Math.min(limit, at + r) };
   });
   const calls = pools.flatMap((p, i) => { const c: Call[] = []; for (let w = plan[i].lo; w <= plan[i].hi; w++) c.push({ target: p.dex.tickLens, data: abi.encodeFunctionData('getPopulatedTicksInWord', [p.address, w]) }); return c; });
-  const got = await multicall(provider, calls, block, 30); // each call reads up to 256 ticks, so keep batches small
+  // Each call reads up to 256 ticks, about 3M gas, so keep batches small.
+  const got = await multicall(provider, calls, block, 10);
+  // A call that ran out of gas inside a batch looks like any other failure, so ask again on its own.
+  const failed = got.flatMap((r, i) => (r ? [] : [i]));
+  if (failed.length) (await multicall(provider, failed.map(i => calls[i]), block, 1)).forEach((r, j) => { got[failed[j]] = r; });
   let k = 0;
   return pools.map((p, i) => {
     const { spacing, lo, hi } = plan[i], ticks: V3Tick[] = []; let whole = true;
