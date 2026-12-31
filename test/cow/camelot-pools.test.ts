@@ -12,6 +12,7 @@ const NORMAL = '0x' + '01'.repeat(20), STABLE = '0x' + '02'.repeat(20), SILENT =
 /** Four pools with the same reserves. Selling token0 costs 0.5% on Camelot, selling token1 costs 2%. */
 class Chain extends ethers.providers.BaseProvider {
   stable = new Set([STABLE]);
+  asked: string[] = [];
   constructor() { super({ chainId: 42161, name: 'arbitrum' }); }
   async detectNetwork() { return { chainId: 42161, name: 'arbitrum' }; }
   private answer(to: string, data: string): string | null {
@@ -30,6 +31,7 @@ class Chain extends ethers.providers.BaseProvider {
     const { to, data } = params.transaction;
     if (!data.startsWith(multicall.getSighash('aggregate3'))) { const d = this.answer(to.toLowerCase(), data); if (d === null) throw new Error('execution reverted'); return d; }
     const calls = multicall.decodeFunctionData('aggregate3', data)[0];
+    this.asked.push(...calls.map((c: any) => c.callData));
     return multicall.encodeFunctionResult('aggregate3', [calls.map((c: any) => { const d = this.answer(c.target.toLowerCase(), c.callData); return { success: d !== null, returnData: d || '0x' }; })]);
   }
 }
@@ -47,6 +49,14 @@ describe('Camelot pools', () => {
     expect(preloader.getReserves(NORMAL)!.fees).to.deep.equal([500, 2000]); expect(preloader.getReserves(SUSHI)!.fees).to.equal(undefined);
     const routed = preloader.filterToCachedPools({ [WSTETH]: pools.map(p => market(p)) }); expect(routed[WSTETH].map(m => m.marketAddress)).to.deep.equal([NORMAL, SUSHI]);
     chain.stable.add(NORMAL); await refresh(); expect(preloader.getCachedPools(), 'a pool can become stable later').to.deep.equal([SUSHI]);
+  });
+
+  it('asks only for what can change after the first refresh', async () => {
+    const chain = new Chain(), preloader = new ReservePreloader(chain), refresh = async () => { chain.asked = []; await (preloader as any).refreshReserves([NORMAL, STABLE, SUSHI]); return chain.asked.length; };
+    expect(await refresh()).to.equal(12); const first = [NORMAL, SUSHI].map(p => ({ ...preloader.getReserves(p)!, timestamp: 0 }));
+    expect(await refresh()).to.equal(5); expect([NORMAL, SUSHI].map(p => ({ ...preloader.getReserves(p)!, timestamp: 0 }))).to.deep.equal(first);
+    expect([first[1].token0, first[1].token1]).to.deep.equal([WSTETH, WETH]); expect(preloader.hasReserves(STABLE)).to.equal(false);
+    chain.stable.clear(); await refresh(); expect(preloader.getReserves(STABLE)!.fees, 'no longer stable').to.deep.equal([500, 2000]);
   });
 
   it('charges the live fee for the token being sold, and quotes nothing for a stable or unknown pool', async () => {
