@@ -19,8 +19,6 @@ import logger from '../../utils/logger';
 export interface AuctionPoolMatcherIndex {
   /** Pool address (lowercase) -> auction liquidity index */
   byAddress: Map<string, number>;
-  /** Sorted token pair "token0-token1" (lowercase) -> array of auction indices */
-  byTokenPair: Map<string, number[]>;
   /** Total pools indexed */
   poolCount: number;
 }
@@ -36,7 +34,6 @@ export function buildAuctionPoolMatcherIndex(
   normalizedLiquidity: CoWLiquidity[]
 ): AuctionPoolMatcherIndex {
   const byAddress = new Map<string, number>();
-  const byTokenPair = new Map<string, number[]>();
 
   for (const pool of normalizedLiquidity) {
     // Must have auctionLiquidityIndex set (from normalization)
@@ -54,35 +51,15 @@ export function buildAuctionPoolMatcherIndex(
         byAddress.set(address, idx);
       }
     }
-
-    // Index by sorted token pair
-    if (pool.tokens && pool.tokens.length >= 2) {
-      // Normalize and sort tokens for consistent key
-      const normalizedTokens = pool.tokens
-        .map((t) => t.toLowerCase())
-        .sort();
-
-      // Create key from first two tokens (most pools are pairs)
-      const pairKey = `${normalizedTokens[0]}-${normalizedTokens[1]}`;
-
-      let indices = byTokenPair.get(pairKey);
-      if (!indices) {
-        indices = [];
-        byTokenPair.set(pairKey, indices);
-      }
-      indices.push(idx);
-    }
   }
 
   logger.debug('Built auction pool matcher index', {
     byAddressCount: byAddress.size,
-    byTokenPairCount: byTokenPair.size,
     poolCount: normalizedLiquidity.length,
   });
 
   return {
     byAddress,
-    byTokenPair,
     poolCount: normalizedLiquidity.length,
   };
 }
@@ -90,10 +67,10 @@ export function buildAuctionPoolMatcherIndex(
 /**
  * Find matching auction liquidity index for a discovered pool.
  *
- * Matching rules (strict to avoid mis-wiring):
- * 1. Primary: Exact pool address match (most reliable)
- * 2. Fallback: Token pair match ONLY if exactly one candidate exists
- * 3. Otherwise: Return undefined (caller should use custom interaction)
+ * Only an exact address match counts. Another pool for the same tokens has its
+ * own reserves, so a quote from one is not executable on the other, and two
+ * legs of a split could end up on the same auction pool.
+ * Otherwise returns undefined (caller should use a custom interaction).
  *
  * @param market Discovered EthMarket to match
  * @param index Pre-built AuctionPoolMatcherIndex
@@ -103,7 +80,6 @@ export function findMatchingAuctionLiquidity(
   market: EthMarket,
   index: AuctionPoolMatcherIndex
 ): number | undefined {
-  // 1. Try exact address match (most reliable)
   if (market.marketAddress) {
     const address = market.marketAddress.toLowerCase();
     const addressMatch = index.byAddress.get(address);
@@ -113,33 +89,6 @@ export function findMatchingAuctionLiquidity(
         auctionIndex: addressMatch,
       });
       return addressMatch;
-    }
-  }
-
-  // 2. Try token pair match - ONLY if exactly one candidate
-  if (market.tokens && market.tokens.length >= 2) {
-    const normalizedTokens = market.tokens
-      .map((t) => t.toLowerCase())
-      .sort();
-
-    const pairKey = `${normalizedTokens[0]}-${normalizedTokens[1]}`;
-    const candidates = index.byTokenPair.get(pairKey);
-
-    if (candidates && candidates.length === 1) {
-      // Only use token pair match if there's exactly one candidate
-      // to avoid mis-wiring when multiple pools have the same token pair
-      logger.debug('Matched discovered pool by token pair (single candidate)', {
-        tokens: pairKey.slice(0, 20),
-        auctionIndex: candidates[0],
-      });
-      return candidates[0];
-    }
-
-    if (candidates && candidates.length > 1) {
-      logger.debug('Multiple candidates for token pair - skipping match', {
-        tokens: pairKey.slice(0, 20),
-        candidateCount: candidates.length,
-      });
     }
   }
 

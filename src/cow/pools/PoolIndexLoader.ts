@@ -20,6 +20,7 @@ import logger from '../../utils/logger';
 import { reserveCache } from '../../utils/ReserveCache';
 import { rpcCallTracker } from '../../utils/RPCCallTracker';
 import { getReservePreloader } from './ReservePreloader';
+import { camelotState, GET_RESERVES_CALL, STABLE_SWAP_CALL } from './camelot';
 
 // Uniswap V3 Quoter ABI (minimal)
 const QUOTER_ABI = [
@@ -243,7 +244,7 @@ function createV2MarketFromPool(
     [pool.token0, pool.token1],
     protocol,
     tokenAddress,
-    pool.fee,
+    v2FeeBps(pool),
     pool.reserve0,
     pool.reserve1
   );
@@ -467,6 +468,14 @@ function buildMarketsByToken(poolIndex: PoolIndex): MarketsByToken {
 }
 
 /**
+ * V2 pool fee in basis points. The index stores Camelot fees as the contract
+ * does, out of 100000 (300 = 0.3%), and every other V2 fee in basis points.
+ */
+export function v2FeeBps(pool: { dex: string; fee: number }): number {
+  return pool.dex === 'camelot' ? pool.fee / 10 : pool.fee;
+}
+
+/**
  * Preloaded V2-style market (SushiSwap, Camelot)
  * Contains reserves from the pool index without requiring RPC calls.
  * Supports live reserve fetching when provider is available.
@@ -477,9 +486,13 @@ class PreloadedV2Market implements EthMarket {
   public readonly protocol: string;
   public readonly tokenAddress: string;
   public auctionLiquidityIndex?: number;
+  /** The genetic search charges other V2 pools a flat 0.3%, but Camelot sets fees per pool and direction. */
+  public readonly quotesLocally: boolean;
 
   private _reserves: BigNumber[];
   private readonly _fee: number;
+  /** Camelot only: live fees, out of 100000. Unset until the pool is known not to be a stable one. */
+  private _camelotFees?: [number, number];
   private _lastLiveUpdate = 0;
   private readonly LIVE_CACHE_TTL_MS = 5000; // Cache live reserves for 5 seconds
 
@@ -499,6 +512,7 @@ class PreloadedV2Market implements EthMarket {
     this.tokenAddress = tokenAddress;
     this._fee = fee;
     this._reserves = [BigNumber.from(reserve0), BigNumber.from(reserve1)];
+    this.quotesLocally = protocol.toLowerCase() === 'camelot';
   }
 
   /**
@@ -518,6 +532,7 @@ class PreloadedV2Market implements EthMarket {
       const preloaded = preloader.getReserves(this.marketAddress);
       if (preloaded) {
         this._reserves = [preloaded.reserve0, preloaded.reserve1];
+        this._camelotFees = preloaded.fees;
         this._lastLiveUpdate = preloaded.timestamp;
         return;
       }
@@ -528,6 +543,17 @@ class PreloadedV2Market implements EthMarket {
     if (!_liveQuoteProvider) return;
 
     try {
+      if (this.quotesLocally) {
+        const provider = _liveQuoteProvider;
+        rpcCallTracker.recordCall('getReserves', true);
+        const [reserves, stableSwap] = await Promise.all([GET_RESERVES_CALL, STABLE_SWAP_CALL].map(data => provider.call({ to: this.marketAddress, data })));
+        const state = camelotState(reserves, stableSwap);
+        this._camelotFees = state?.fees;
+        if (state) this._reserves = state.reserves;
+        this._lastLiveUpdate = now;
+        return;
+      }
+
       // Check global reserve cache first (shared across all markets!)
       const blockNumber = await _liveQuoteProvider.getBlockNumber();
       rpcCallTracker.recordCall('getBlockNumber', true);
@@ -576,7 +602,7 @@ class PreloadedV2Market implements EthMarket {
   }
 
   async getTradingFee(): Promise<BigNumber> {
-    return BigNumber.from(this._fee * 10); // Convert to basis points * 10
+    return BigNumber.from(Math.round(this._fee * 10)); // Convert to basis points * 10
   }
 
   async updateReserves(): Promise<void> {
@@ -596,14 +622,16 @@ class PreloadedV2Market implements EthMarket {
     const indexOut = this.tokens.findIndex(t => t.toLowerCase() === tokenOut.toLowerCase());
     if (indexIn === -1 || indexOut === -1) throw new Error('Token not found in pair');
 
+    if (this.quotesLocally && !this._camelotFees) return BigNumber.from(0);
+
     const reserveIn = this._reserves[indexIn];
     const reserveOut = this._reserves[indexOut];
 
-    // Constant product formula with fee
-    const feeNumerator = 10000 - this._fee;
-    const amountInWithFee = amountIn.mul(feeNumerator);
+    // Constant product formula with fee, in units of 1/100000 so tenths of a basis point survive
+    const fee = this._camelotFees ? this._camelotFees[indexIn] : Math.round(this._fee * 10);
+    const amountInWithFee = amountIn.mul(100000 - fee);
     const numerator = amountInWithFee.mul(reserveOut);
-    const denominator = reserveIn.mul(10000).add(amountInWithFee);
+    const denominator = reserveIn.mul(100000).add(amountInWithFee);
     return numerator.div(denominator);
   }
 

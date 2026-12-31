@@ -138,7 +138,7 @@ export const ARBITRUM_CONFIG: ChainConfig = {
     },
     TraderJoeV1: {
       factory: '0xaE4EC9901c3076D0DdBe76A520F9E90a6227aCB7',  // Trader Joe V1
-      router: '0x60aE616a2155Ee3d9A68541Ba4544862310933d4',
+      router: '0xbeE5c10Cf6E4F68f831E11C1D9E59B43560B3642',
       fee: 300
     },
     RamsesLegacy: {

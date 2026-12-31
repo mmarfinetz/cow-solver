@@ -128,11 +128,16 @@ export class CoWSplitRoutingGA {
 
   constructor(config?: Partial<SplitGAConfig>) {
     this.config = { ...DEFAULT_CONFIG, ...config };
-    logger.info('[Split GA] Initialized', {
+    logger.debug('[Split GA] Initialized', {
       populationSize: this.config.populationSize,
       maxSplits: this.config.maxSplits,
       timeBudgetMs: this.config.timeBudgetMs
     });
+  }
+
+  /** The same settings with a search state of its own, so that orders can be optimized side by side. */
+  fork(): CoWSplitRoutingGA {
+    return new CoWSplitRoutingGA(this.config);
   }
 
   /**

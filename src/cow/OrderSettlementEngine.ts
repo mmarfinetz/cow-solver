@@ -32,13 +32,14 @@ export interface ParsedOrder {
  * Represents a Coincidence of Wants (CoW) - direct order matching
  */
 export interface CoincidenceOfWants {
-  buyOrder: ParsedOrder;
-  sellOrder: ParsedOrder;
+  buyOrder: ParsedOrder; // Buys matchedToken, whichever kind of order it is
+  sellOrder: ParsedOrder; // Sells matchedToken, whichever kind of order it is
   matchedToken: string; // The token being traded
-  matchedAmount: BigNumber; // Amount that can be matched
-  clearingPrice: BigNumber; // Uniform clearing price
-  buyOrderSurplus: BigNumber;
-  sellOrderSurplus: BigNumber;
+  matchedAmount: BigNumber; // Amount of matchedToken that changes hands
+  paidAmount: BigNumber; // What buyOrder pays for it, in the other token
+  clearingPrice: BigNumber; // paidAmount per matchedAmount
+  buyOrderSurplus: BigNumber; // In the token that order buys
+  sellOrderSurplus: BigNumber; // In the token that order buys
   totalSurplus: BigNumber;
 }
 
@@ -66,6 +67,17 @@ export interface OrderExecutionPath {
 interface TradeDirection {
   sellToken: string;
   buyToken: string;
+}
+
+/** Integer square root, rounded down */
+function sqrt(n: bigint): bigint {
+  if (n < 2n) return n;
+  let x = 1n << BigInt(Math.ceil(n.toString(2).length / 2)); // never below the root
+  for (;;) {
+    const next = (x + n / x) >> 1n;
+    if (next >= x) return x;
+    x = next;
+  }
 }
 
 /**
@@ -220,8 +232,11 @@ export class OrderSettlementEngine {
    * - One user wants to buy token A with token B
    * - Another user wants to buy token B with token A
    * - Their limit prices cross (allowing profitable matching)
+   *
+   * @param referencePrices market prices by token. With them, matches trade at the market
+   *   price where the limits allow it, and never leave an order clearly below it.
    */
-  public findCoincidenceOfWants(orders: ParsedOrder[]): CoincidenceOfWants[] {
+  public findCoincidenceOfWants(orders: ParsedOrder[], referencePrices?: Map<string, BigNumber>): CoincidenceOfWants[] {
     const cows: CoincidenceOfWants[] = [];
 
     // Group orders by token pair
@@ -253,7 +268,7 @@ export class OrderSettlementEngine {
       // Try to match orders from opposite directions
       for (const order1 of direction1) {
         for (const order2 of direction2) {
-          const cow = this.tryMatchOrders(order1, order2);
+          const cow = this.tryMatchOrders(order1, order2, referencePrices);
           if (cow) {
             cows.push(cow);
           }
@@ -268,101 +283,66 @@ export class OrderSettlementEngine {
   }
 
   /**
-   * Try to match two orders directly
+   * Try to match two orders directly. The two amounts traded are also the clearing
+   * prices, so each order gets exactly what the other one gives, with no rounding.
+   * A fill-or-kill order must be filled completely, so two of them match only
+   * if their amounts fit each other.
    */
-  private tryMatchOrders(order1: ParsedOrder, order2: ParsedOrder): CoincidenceOfWants | null {
-    // Orders must trade opposite directions
-    if (order1.sellToken !== order2.buyToken || order1.buyToken !== order2.sellToken) {
-      return null;
+  private tryMatchOrders(sellOrder: ParsedOrder, buyOrder: ParsedOrder, referencePrices?: Map<string, BigNumber>): CoincidenceOfWants | null {
+    if (sellOrder.sellToken !== buyOrder.buyToken || sellOrder.buyToken !== buyOrder.sellToken) return null;
+    if (sellOrder.feeAmount.gt(0) || buyOrder.feeAmount.gt(0)) return null;
+
+    const big = (o: ParsedOrder) => ({ order: o, sell: BigInt(o.sellAmount.toString()), buy: BigInt(o.buyAmount.toString()) });
+    const a = big(sellOrder), b = big(buyOrder);
+    if (a.sell <= 0n || a.buy <= 0n || b.sell <= 0n || b.buy <= 0n) return null;
+    if (a.buy * b.buy > a.sell * b.sell) return null; // the limit prices do not cross
+
+    // Tokens paid per token matched, scaled by 2^128: the market price kept just inside
+    // the two limits, or halfway between the limits if no market prices are given.
+    let rate = sqrt((a.buy * b.sell << 256n) / (a.sell * b.buy)), fair = (_matched: bigint, _paid: bigint) => true;
+    if (referencePrices) {
+      const [p, q] = [sellOrder.sellToken, sellOrder.buyToken].map(t => BigInt((referencePrices.get(t) || 0).toString()));
+      if (p <= 0n || q <= 0n) return null;
+      const low = (a.buy << 128n) / a.sell, high = (b.sell << 128n) / b.buy, margin = (high - low) / 100n, market = (p << 128n) / q;
+      rate = market < low + margin ? low + margin : market > high - margin ? high - margin : market;
+      fair = (matched, paid) => matched * p * 1000n >= paid * q * 995n && paid * q * 1000n >= matched * p * 995n;
     }
+    if (rate === 0n) return null;
+    const paidFor = (matched: bigint) => matched * rate >> 128n, matchedFor = (paid: bigint) => (paid << 128n) / rate;
 
-    // Check if limit prices cross
-    // order1 sells A for B at price p1 (how much B per A)
-    // order2 sells B for A at price p2 (how much A per B)
-    // Prices cross if: p1 * p2 <= 1 (equivalent to: order1.limitPrice * order2.limitPrice <= PRECISION^2)
+    // Each candidate fills one order completely, and the first fills both.
+    const candidates: [bigint, bigint][] = [
+      a.order.kind === 'sell' ? [a.sell, paidFor(a.sell)] : [matchedFor(a.buy), a.buy],
+      b.order.kind === 'sell' ? [matchedFor(b.sell), b.sell] : [b.buy, paidFor(b.buy)],
+    ];
+    if (a.order.kind === b.order.kind) candidates.unshift(a.order.kind === 'sell' ? [a.sell, b.sell] : [b.buy, a.buy]);
 
-    const priceProduct = order1.limitPrice.mul(order2.limitPrice);
-    const priceThreshold = this.PRECISION.mul(this.PRECISION);
+    const accepts = (o: typeof a, sold: bigint, bought: bigint) => {
+      const [executed, full] = o.order.kind === 'sell' ? [sold, o.sell] : [bought, o.buy];
+      return sold > 0n && bought > 0n && sold * o.buy <= bought * o.sell // the limit price holds
+        && (executed === full || (o.order.partiallyFillable && executed < full))
+        && o.sell * bought < 1n << 256n; // the settlement contract multiplies amounts by prices
+    };
+    const match = candidates.find(([matched, paid]) => accepts(a, matched, paid) && accepts(b, paid, matched) && fair(matched, paid));
+    if (!match) return null;
 
-    if (priceProduct.gt(priceThreshold)) {
-      // Prices don't cross - no profitable match
-      return null;
-    }
-
-    // Calculate matched amounts
-    // The matched amount is limited by:
-    // 1. order1's sell amount
-    // 2. order2's buy amount (for the token order1 is selling)
-    const maxMatchFromOrder1 = order1.sellAmount;
-    const maxMatchFromOrder2 = order2.buyAmount; // order2 wants to buy what order1 sells
-
-    const matchedAmount = maxMatchFromOrder1.lt(maxMatchFromOrder2)
-      ? maxMatchFromOrder1
-      : maxMatchFromOrder2;
-
-    if (matchedAmount.isZero()) {
-      return null;
-    }
-
-    // Calculate uniform clearing price (geometric mean of limit prices)
-    // clearingPrice = sqrt(order1.limitPrice * order2.limitPrice)
-    // This ensures both parties are better off than their limit prices
-    const clearingPrice = this.geometricMean(order1.limitPrice, order2.limitPrice);
-
-    // Calculate surplus for each order
-    // order1 surplus: amount of buy token received above limit price
-    const order1Executed = matchedAmount;
-    const order1ExpectedReceive = order1Executed.mul(clearingPrice).div(this.PRECISION);
-    const order1MinReceive = order1Executed.mul(order1.limitPrice).div(this.PRECISION);
-    const order1Surplus = order1ExpectedReceive.sub(order1MinReceive);
-
-    // order2 surplus: amount of sell token saved vs limit price
-    const order2Received = order1Executed; // order2 receives what order1 sold
-    const order2ExpectedPay = order2Received.mul(this.PRECISION).div(clearingPrice);
-    const order2MaxPay = order2Received.mul(this.PRECISION).div(order2.limitPrice);
-    const order2Surplus = order2MaxPay.sub(order2ExpectedPay);
-
-    const totalSurplus = order1Surplus.add(order2Surplus);
-
-    // Only accept if both orders get positive surplus
-    if (order1Surplus.lte(0) || order2Surplus.lte(0)) {
-      return null;
-    }
+    const [matched, paid] = match, bn = (x: bigint) => BigNumber.from(x.toString());
+    const surplus = (o: typeof a, sold: bigint, bought: bigint) => bn(bought - (sold * o.buy + o.sell - 1n) / o.sell);
+    const sellOrderSurplus = surplus(a, matched, paid), buyOrderSurplus = surplus(b, paid, matched);
+    const totalSurplus = sellOrderSurplus.add(buyOrderSurplus);
+    if (totalSurplus.lte(0)) return null;
 
     return {
-      buyOrder: order1.kind === 'buy' ? order1 : order2,
-      sellOrder: order1.kind === 'sell' ? order1 : order2,
-      matchedToken: order1.sellToken,
-      matchedAmount,
-      clearingPrice,
-      buyOrderSurplus: order1.kind === 'buy' ? order1Surplus : order2Surplus,
-      sellOrderSurplus: order1.kind === 'sell' ? order1Surplus : order2Surplus,
+      buyOrder,
+      sellOrder,
+      matchedToken: sellOrder.sellToken,
+      matchedAmount: bn(matched),
+      paidAmount: bn(paid),
+      clearingPrice: bn(paid).mul(this.PRECISION).div(bn(matched)),
+      buyOrderSurplus,
+      sellOrderSurplus,
       totalSurplus
     };
-  }
-
-  /**
-   * Calculate geometric mean of two BigNumbers (for clearing price)
-   */
-  private geometricMean(a: BigNumber, b: BigNumber): BigNumber {
-    // sqrt(a * b) = sqrt(a) * sqrt(b)
-    // For better precision, we use: sqrt(a * b)
-
-    // Use Newton's method for square root
-    const product = a.mul(b);
-    if (product.isZero()) return BigNumber.from(0);
-
-    let x = product.div(2);
-    let y = product;
-
-    // Iterate until convergence
-    for (let i = 0; i < 10; i++) {
-      if (x.gte(y)) break;
-      y = x;
-      x = product.div(x).add(x).div(2);
-    }
-
-    return y;
   }
 
   /**

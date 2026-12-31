@@ -393,6 +393,7 @@ export function normalizeAuctionLiquidity(rawLiquidity: any): CoWLiquidity[] {
                 tick: entry.tick,
                 liquidity: liquidity,
                 ticks: entry.ticks,
+          liquidityNet: entry.liquidityNet,
                 auctionLiquidityIndex: index,
               };
               result.push(pool);
@@ -429,6 +430,7 @@ export function normalizeAuctionLiquidity(rawLiquidity: any): CoWLiquidity[] {
           tick: entry.tick,
           liquidity: liquidity,
           ticks: entry.ticks,
+          liquidityNet: entry.liquidityNet,
           auctionLiquidityIndex: index,
         };
 

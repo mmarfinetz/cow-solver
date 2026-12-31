@@ -11,6 +11,8 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { gzip } from 'zlib';
+import { promisify } from 'util';
 import { CoWAuction, CoWOrder, CoWLiquidity, CoWSolution } from '../types';
 import logger from '../../utils/logger';
 
@@ -111,6 +113,11 @@ export interface OwnerRecord {
   avgOrderSizeUsd: string;
 }
 
+/** Whether these can be an auction's outcome. They come from a request and are used as file names, so nothing else may pass. */
+export function isOutcome(auctionId: string, kind: string, network: string, env: string): boolean {
+  return /^\d{1,20}$/.test(auctionId) && [kind, network, env].every(x => /^[\w-]{1,64}$/.test(x));
+}
+
 /**
  * OrderflowRecorder - Main class for recording auction data
  */
@@ -118,6 +125,13 @@ export class OrderflowRecorder {
   private readonly dataDir: string;
   private readonly enabled: boolean;
   private writeQueue: Promise<void> = Promise.resolve();
+  /** Save only the compressed auction, our solutions and the summary. */
+  private readonly rawOnly = process.env.ORDERFLOW_RAW_ONLY === 'true';
+  /** Stop recording at this size so a volume never fills up. */
+  private readonly maxBytes = (Number(process.env.ORDERFLOW_MAX_MB) || 400) * 1024 * 1024;
+  private bytesUsed = 0;
+  private pending = 0;
+  private full = false;
 
   // In-memory aggregates (for fast queries without reading files)
   private tokenPairCounts: Map<string, number> = new Map();
@@ -133,7 +147,7 @@ export class OrderflowRecorder {
 
     if (this.enabled) {
       logger.info(`OrderflowRecorder enabled, writing to ${this.dataDir}`);
-      this.ensureDirectories();
+      this.queueWrite(() => this.ensureDirectories()); // first, so later writes add to a known size
     }
   }
 
@@ -147,7 +161,12 @@ export class OrderflowRecorder {
     solutions?: CoWSolution[],
     solveTimeMs?: number
   ): void {
-    if (!this.enabled) return;
+    if (!this.enabled || this.full) return;
+    // Auctions can hold thousands of orders. Skip one rather than queue without limit.
+    if (this.pending >= 3) {
+      logger.warn(`OrderflowRecorder busy, skipping auction ${auction.id}`);
+      return;
+    }
 
     const timestamp = new Date().toISOString();
     const date = timestamp.split('T')[0];
@@ -180,35 +199,26 @@ export class OrderflowRecorder {
     // Update in-memory aggregates
     this.updateAggregates(orders, liquidity);
 
+    this.pending++;
+    this.queueWrite(async () => {
+      try {
+        const dir = path.join(this.dataDir, network, date, String(auction.id));
+        const packed = await promisify(gzip)(JSON.stringify({ network, env, timestamp, solveTimeMs, auction, solutions }));
+        await this.write(path.join(dir, 'auction.raw.json.gz'), packed);
+        if (this.rawOnly) await this.write(path.join(dir, 'summary.json'), JSON.stringify(summary));
+      } finally {
+        this.pending--;
+      }
+    });
+    if (this.rawOnly) return;
+
     // Queue async writes
     this.queueWrite(async () => {
       const auctionDir = path.join(this.dataDir, network, date, auction.id);
-      await fs.promises.mkdir(auctionDir, { recursive: true });
-
-      await Promise.all([
-        fs.promises.writeFile(
-          path.join(auctionDir, 'summary.json'),
-          JSON.stringify(summary, null, 2)
-        ),
-        fs.promises.writeFile(
-          path.join(auctionDir, 'orders.json'),
-          JSON.stringify(orders, null, 2)
-        ),
-        fs.promises.writeFile(
-          path.join(auctionDir, 'liquidity.json'),
-          JSON.stringify(liquidity, null, 2)
-        ),
-        fs.promises.writeFile(
-          path.join(auctionDir, 'token_flows.json'),
-          JSON.stringify(tokenFlows, null, 2)
-        ),
-        solutions
-          ? fs.promises.writeFile(
-              path.join(auctionDir, 'solutions.json'),
-              JSON.stringify(solutions, null, 2)
-            )
-          : Promise.resolve(),
-      ]);
+      const files: Record<string, unknown> = { summary, orders, liquidity, token_flows: tokenFlows, solutions };
+      for (const [name, content] of Object.entries(files)) {
+        if (content) await this.write(path.join(auctionDir, `${name}.json`), JSON.stringify(content, null, 2));
+      }
     });
 
     // Also append to daily CSVs for easy analysis
@@ -225,7 +235,7 @@ export class OrderflowRecorder {
     network: string,
     env: string
   ): void {
-    if (!this.enabled) return;
+    if (!this.enabled || !isOutcome(auctionId, kind, network, env)) return;
 
     const timestamp = new Date().toISOString();
     const date = timestamp.split('T')[0];
@@ -247,20 +257,14 @@ export class OrderflowRecorder {
         won: kind === 'success',
       };
 
-      await fs.promises.mkdir(auctionDir, { recursive: true });
-      await fs.promises.writeFile(outcomePath, JSON.stringify(outcome, null, 2));
+      await this.write(outcomePath, JSON.stringify(outcome, null, 2));
 
       // Also append to outcomes CSV
-      const outcomesCsv = path.join(this.dataDir, network, date, 'outcomes.csv');
-      const csvLine = `${timestamp},${auctionId},${solutionId},${kind},${kind === 'success'}\n`;
-
-      try {
-        await fs.promises.appendFile(outcomesCsv, csvLine);
-      } catch {
-        // File might not exist, create with header
-        const header = 'timestamp,auctionId,solutionId,kind,won\n';
-        await fs.promises.writeFile(outcomesCsv, header + csvLine);
-      }
+      await this.append(
+        path.join(this.dataDir, network, date, 'outcomes.csv'),
+        'timestamp,auctionId,solutionId,kind,won\n',
+        `${timestamp},${auctionId},${solutionId},${kind},${kind === 'success'}\n`
+      );
     });
   }
 
@@ -451,34 +455,45 @@ export class OrderflowRecorder {
   ): void {
     this.queueWrite(async () => {
       const dailyDir = path.join(this.dataDir, network, date);
-      await fs.promises.mkdir(dailyDir, { recursive: true });
 
-      // Auctions CSV
-      const auctionsCsv = path.join(dailyDir, 'auctions.csv');
-      const auctionLine = `${summary.timestamp},${summary.auctionId},${summary.orderCount},${summary.liquidityCount},${summary.uniqueTokens},${summary.uniqueTokenPairs},${summary.effectiveGasPrice},${summary.solveTimeMs || ''}\n`;
-
-      try {
-        await fs.promises.appendFile(auctionsCsv, auctionLine);
-      } catch {
-        const header =
-          'timestamp,auctionId,orderCount,liquidityCount,uniqueTokens,uniqueTokenPairs,gasPrice,solveTimeMs\n';
-        await fs.promises.writeFile(auctionsCsv, header + auctionLine);
-      }
-
-      // Orders CSV
-      const ordersCsv = path.join(dailyDir, 'orders.csv');
-      for (const order of orders) {
-        const orderLine = `${order.timestamp},${order.auctionId},${order.orderId},${order.sellToken},${order.buyToken},${order.sellAmount},${order.buyAmount},${order.kind},${order.owner},${order.tokenPair}\n`;
-
-        try {
-          await fs.promises.appendFile(ordersCsv, orderLine);
-        } catch {
-          const header =
-            'timestamp,auctionId,orderId,sellToken,buyToken,sellAmount,buyAmount,kind,owner,tokenPair\n';
-          await fs.promises.writeFile(ordersCsv, header + orderLine);
-        }
-      }
+      await this.append(
+        path.join(dailyDir, 'auctions.csv'),
+        'timestamp,auctionId,orderCount,liquidityCount,uniqueTokens,uniqueTokenPairs,gasPrice,solveTimeMs\n',
+        `${summary.timestamp},${summary.auctionId},${summary.orderCount},${summary.liquidityCount},${summary.uniqueTokens},${summary.uniqueTokenPairs},${summary.effectiveGasPrice},${summary.solveTimeMs || ''}\n`
+      );
+      await this.append(
+        path.join(dailyDir, 'orders.csv'),
+        'timestamp,auctionId,orderId,sellToken,buyToken,sellAmount,buyAmount,kind,owner,tokenPair\n',
+        orders.map(o => `${o.timestamp},${o.auctionId},${o.orderId},${o.sellToken},${o.buyToken},${o.sellAmount},${o.buyAmount},${o.kind},${o.owner},${o.tokenPair}\n`).join('')
+      );
     });
+  }
+
+  /** Counts bytes about to be written. False, and recording ends, once they would pass the limit. */
+  private reserve(bytes: number): boolean {
+    if (this.full) return false;
+    if (this.bytesUsed + bytes > this.maxBytes) {
+      this.full = true;
+      logger.warn(`OrderflowRecorder reached ${Math.round(this.maxBytes / 1048576)} MB, recording stopped`);
+      return false;
+    }
+    this.bytesUsed += bytes;
+    return true;
+  }
+
+  /** Every file goes through here or append(), so the size limit covers all of them. */
+  private async write(file: string, content: string | Buffer): Promise<void> {
+    if (!this.reserve(Buffer.byteLength(content))) return;
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    await fs.promises.writeFile(file, content);
+  }
+
+  private async append(file: string, header: string, lines: string): Promise<void> {
+    if (!lines) return;
+    const text = fs.existsSync(file) ? lines : header + lines;
+    if (!this.reserve(Buffer.byteLength(text))) return;
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    await fs.promises.appendFile(file, text);
   }
 
   private queueWrite(fn: () => Promise<void>): void {
@@ -490,10 +505,20 @@ export class OrderflowRecorder {
   private async ensureDirectories(): Promise<void> {
     try {
       await fs.promises.mkdir(this.dataDir, { recursive: true });
+      this.bytesUsed = await dirSize(this.dataDir);
     } catch (err) {
       logger.warn(`Failed to create research directory: ${(err as Error).message}`);
     }
   }
+}
+
+async function dirSize(dir: string): Promise<number> {
+  let total = 0;
+  for (const e of await fs.promises.readdir(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    total += e.isDirectory() ? await dirSize(p) : (await fs.promises.stat(p)).size;
+  }
+  return total;
 }
 
 export interface ResearchStats {

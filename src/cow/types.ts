@@ -71,6 +71,8 @@ export interface CoWLiquidity {
     liquidityNet: string;
     liquidityGross?: string;
   }>;
+  /** Tick index to liquidity change, as CoW's driver sends it. */
+  liquidityNet?: Record<string, string>;
 
   /**
    * Index into auction.liquidity[] array.
